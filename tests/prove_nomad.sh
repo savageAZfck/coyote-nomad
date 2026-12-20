@@ -260,6 +260,20 @@ for _ in $(seq 1 50); do
 done
 grep -q "listening" "$TMP/meshnode.log" || fail "meshnode did not start"
 grep -q "listening" "$TMP/pccnode.log" || fail "pccnode did not start"
+"$ROOT/bin/nomad-se" status > "$TMP/se_status.json" 2>"$TMP/se_status.err" || { cat "$TMP/se_status.err" >&2; fail "nomad-se status"; }
+assert_has_fixed "$TMP/se_status.json" '"secure_enclave":true'
+assert_has_fixed "$TMP/se_status.json" '"key_present":true'
+"$ROOT/bin/nomad-se" attest "pcc-attest:selftest" > "$TMP/se_att.json" 2>"$TMP/se_att.err" || { cat "$TMP/se_att.err" >&2; fail "nomad-se attest"; }
+assert_has_fixed "$TMP/se_att.json" '"attestation_class":"secure-enclave-p256"'
+assert_has_fixed "$TMP/se_att.json" '"platform":"apple-secure-enclave"'
+SE_PUB="$(perl -ne 'print $1 if /"public_key":"([^"]+)"/' "$TMP/se_att.json")"
+SE_SIG="$(perl -ne 'print $1 if /"sig":"([^"]+)"/' "$TMP/se_att.json")"
+[ -n "$SE_PUB" ] && [ -n "$SE_SIG" ] || fail "SE attestation missing public key or signature"
+"$ROOT/bin/nomad-se" verify "pcc-attest:selftest" "$SE_PUB" "$SE_SIG" > "$TMP/se_verify.log" 2>&1 || { cat "$TMP/se_verify.log" >&2; fail "SE signature verify"; }
+assert_has "$TMP/se_verify.log" '"verify":"ok"'
+expect_fail "tampered Secure Enclave attestation message" "$ROOT/bin/nomad-se" verify "pcc-attest:selftest-tampered" "$SE_PUB" "$SE_SIG"
+echo "  ✓ Secure Enclave P-256 key present; hardware signature verifies and tampered message is rejected"
+
 "$COYOTE" run src/offload_sites.cy -o "$TMP/build_sites" > "$TMP/sites_run.log" 2>&1 || { cat "$TMP/sites_run.log" >&2; fail "run offload_sites.cy"; }
 cat "$TMP/sites_run.log"
 assert_has "$TMP/sites_run.log" "pcc: attested"

@@ -1,0 +1,188 @@
+diff --git a/src/pcc.rs b/src/pcc.rs
+index 3e36745..e67af05 100644
+--- a/src/pcc.rs
++++ b/src/pcc.rs
+@@ -166,20 +166,67 @@ impl Backend for PccBackend {
+             .as_str()
+             .ok_or_else(|| "attestation missing nonce".to_string())?
+             .to_string();
+-        let sig = att["sig"]
+-            .as_str()
+-            .ok_or_else(|| "attestation missing sig".to_string())?;
+-        let expect = wire::hmac_hex(&secret, &format!("pcc-attest:{nonce}"));
+-        if sig != expect {
+-            return Err("pcc attestation invalid — refusing to bind".into());
+-        }
+-        // verified — the node is a treaty'd peer. Log what it claims to be.
++        let class = att["attestation_class"].as_str().unwrap_or("unknown");
++        let allow_software =
++            std::env::var("COYOTE_PCC_ALLOW_SOFTWARE_ATTEST").ok().as_deref() == Some("1");
+         let claim = att["node"].as_str().unwrap_or("unknown");
+-        eprintln!(
+-            "pcc: attested {claim} caps={} nonce={}…",
+-            att["caps"].as_str().unwrap_or("-"),
+-            &nonce[..16.min(nonce.len())]
+-        );
++        if class == "secure-enclave-p256" {
++            let msg = format!("pcc-attest:{nonce}");
++            let pubkey = att["public_key"]
++                .as_str()
++                .ok_or_else(|| "attestation missing public_key".to_string())?;
++            let sig = att["sig"]
++                .as_str()
++                .ok_or_else(|| "attestation missing sig".to_string())?;
++            let expect_mac = wire::hmac_hex(&secret, &msg);
++            if att["channel_mac"].as_str().unwrap_or("") != expect_mac
++                || att["message"].as_str().unwrap_or("") != msg
++            {
++                return Err("pcc attestation channel mac invalid — refusing to bind".into());
++            }
++            let (ok, out_s, _) = se_helper_run(&["verify", &msg, pubkey, sig])?;
++            if !ok {
++                return Err(format!(
++                    "pcc Secure Enclave attestation invalid — refusing to bind ({})",
++                    out_s.trim()
++                ));
++            }
++            if let Ok(pin) = std::env::var("COYOTE_PCC_SE_FINGERPRINT") {
++                let pin = pin.trim();
++                if !pin.is_empty() && att["key_fingerprint"].as_str() != Some(pin) {
++                    return Err(
++                        "pcc Secure Enclave fingerprint does not match pinned COYOTE_PCC_SE_FINGERPRINT"
++                            .into(),
++                    );
++                }
++            }
++            eprintln!(
++                "pcc: attested {claim} caps={} attestation=secure-enclave-p256 fingerprint={} nonce={}…",
++                att["caps"].as_str().unwrap_or("-"),
++                att["key_fingerprint"].as_str().unwrap_or("-"),
++                &nonce[..16.min(nonce.len())]
++            );
++        } else if class == "software-loopback" {
++            if !allow_software {
++                return Err(
++                    "pcc attestation is software-loopback, not Secure Enclave — refusing to bind"
++                        .into(),
++                );
++            }
++            let sig = att["sig"].as_str().unwrap_or("");
++            let expect = wire::hmac_hex(&secret, &format!("pcc-attest:{nonce}"));
++            if sig != expect {
++                return Err("pcc attestation invalid — refusing to bind".into());
++            }
++            eprintln!(
++                "pcc: attested {claim} caps={} attestation=software-loopback nonce={}…",
++                att["caps"].as_str().unwrap_or("-"),
++                &nonce[..16.min(nonce.len())]
++            );
++        } else {
++            return Err(format!("pcc attestation class {class} unsupported — refusing to bind"));
++        }
++
+ 
+         // 2. bind — now secrets may cross.
+         let mut bind = wire::Frame::new("bind");
+@@ -359,7 +406,39 @@ struct BoundProgram {
+     seq: u64,
+ }
+ 
+-fn attestation(nonce: &str, secret: &[u8]) -> serde_json::Value {
++fn se_helper_path() -> Option<String> {
++    if let Ok(p) = std::env::var("NOMAD_SE_HELPER") {
++        if !p.trim().is_empty() {
++            return Some(p);
++        }
++    }
++    if let Ok(exe) = std::env::current_exe() {
++        if let Some(dir) = exe.parent() {
++            let p = dir.join("nomad-se");
++            if p.exists() {
++                return Some(p.to_string_lossy().to_string());
++            }
++        }
++    }
++    None
++}
++
++fn se_helper_run(args: &[&str]) -> Result<(bool, String, String), String> {
++    let helper = se_helper_path().ok_or_else(|| {
++        "Secure Enclave helper nomad-se not found (set NOMAD_SE_HELPER)".to_string()
++    })?;
++    let out = std::process::Command::new(&helper)
++        .args(args)
++        .output()
++        .map_err(|e| format!("run Secure Enclave helper {helper}: {e}"))?;
++    Ok((
++        out.status.success(),
++        String::from_utf8_lossy(&out.stdout).to_string(),
++        String::from_utf8_lossy(&out.stderr).to_string(),
++    ))
++}
++
++fn software_attestation(nonce: &str, secret: &[u8]) -> serde_json::Value {
+     serde_json::json!({
+         "node": format!("coyote-apple/pccnode {}", env!("CARGO_PKG_VERSION")),
+         "build": env!("CARGO_PKG_VERSION"),
+@@ -370,6 +449,51 @@ fn attestation(nonce: &str, secret: &[u8]) -> serde_json::Value {
+     })
+ }
+ 
++fn attestation(nonce: &str, secret: &[u8]) -> Result<serde_json::Value, String> {
++    let message = format!("pcc-attest:{nonce}");
++    let allow_software =
++        std::env::var("COYOTE_PCC_ALLOW_SOFTWARE_ATTEST").ok().as_deref() == Some("1");
++    match se_helper_run(&["attest", &message]) {
++        Ok((true, stdout, _)) => {
++            let mut v: serde_json::Value = serde_json::from_str(stdout.trim())
++                .map_err(|e| format!("secure enclave attestation json: {e}"))?;
++            if v["attestation_class"].as_str() != Some("secure-enclave-p256") {
++                return Err("secure enclave helper returned wrong attestation class".into());
++            }
++            if v["sig"].as_str().unwrap_or("").is_empty()
++                || v["public_key"].as_str().unwrap_or("").is_empty()
++            {
++                return Err("secure enclave attestation missing sig or public_key".into());
++            }
++            v["nonce"] = serde_json::json!(nonce);
++            v["node"] =
++                serde_json::json!(format!("coyote-apple/pccnode {}", env!("CARGO_PKG_VERSION")));
++            v["build"] = serde_json::json!(env!("CARGO_PKG_VERSION"));
++            v["caps"] = serde_json::json!("plain,enc,cpu-eval");
++            v["message"] = serde_json::json!(message);
++            v["channel_mac"] = serde_json::json!(wire::hmac_hex(secret, &message));
++            Ok(v)
++        }
++        Ok((_, _, stderr)) => {
++            if allow_software {
++                Ok(software_attestation(nonce, secret))
++            } else {
++                Err(format!(
++                    "Secure Enclave attestation failed: {}",
++                    stderr.trim()
++                ))
++            }
++        }
++        Err(e) => {
++            if allow_software {
++                Ok(software_attestation(nonce, secret))
++            } else {
++                Err(e)
++            }
++        }
++    }
++}
++
+ /// `coyote-apple pccnode --listen host:port`
+ pub fn serve(listen: &str) -> Result<(), String> {
+     let secret = wire::resolve_secret()?;
+@@ -416,7 +540,8 @@ fn serve_conn(s: &mut TcpStream, secret: &[u8], enc: bool) -> Result<(), String>
+         match frame.op.as_str() {
+             "attest" => {
+                 let mut r = wire::Frame::new("attest-ok");
+-                r.text = Some(attestation(&nonce, secret).to_string());
++                let att = attestation(&nonce, secret)?;
++                r.text = Some(att.to_string());
+                 wire::write_packet(s, &r, &[], cipher.as_ref())?;
+             }
+             "ping" => {

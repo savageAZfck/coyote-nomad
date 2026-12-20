@@ -1890,6 +1890,8 @@ fn run_certify(out_path: &str) -> Result<(), String> {
 
     let files = [
         "src/transport.rs",
+        "src/se_attest.swift",
+        "patches/coyote-apple-pcc-se.patch",
         "src/mesh_os.cy",
         "src/consensus.cy",
         "src/fleet_state.cy",

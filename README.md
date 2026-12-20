@@ -61,6 +61,8 @@ by WiFi, Ethernet, LTE, satellite terminals, or radio IP bridges.
 | `src/blind_route.cy` | Reversible ARX mission-routing circuit (`enc_rev`), secret weight noninterference (`flow`), and calibrated differential privacy (`dp`) |
 | `src/offload.cy` | Local Apple Neural Engine `fn` perception kernel and Metal `gpu fn` path-planning kernel for silicon parity |
 | `src/offload_sites.cy` | Scout offload to treaty'd mesh peer, attested PCC node, and ciphertext evaluation at that PCC node; explicit `cap mesh` / `cap pcc` declarations |
+| `src/se_attest.swift` | macOS Secure Enclave P-256 helper (`nomad-se`): creates/loads the hardware key, signs PCC nonces, verifies signatures |
+| `patches/coyote-apple-pcc-se.patch` | Idempotent patch applied by `make build`: Secure Enclave attestation in `pccnode` and client-side signature verification (fail closed) |
 | `specs/nomad.mps` | Multiparty session type: discovery, relay, task auction, sensor fusion, quorum, commit, heal, with an awarded/denied choice that reconverges |
 | `specs/nomad_trace.jsonl` | Conforming 11-message fleet trace |
 | `specs/nomad.cyproto` | Witness-chain protocol automaton for `conform` |
@@ -80,6 +82,7 @@ Prerequisites:
   binary crate with `COYOTE_PLUGIN_SRC=$PWD/src/transport.rs` and a separate
   `CARGO_TARGET_DIR=$PWD/target`.
 - `bash`, `awk`, and `perl` for the proof script. No Python is used anywhere.
+- macOS Swift toolchain (`swiftc`) to build `bin/nomad-se`, the Secure Enclave helper.
 
 ```sh
 make build     # builds coyote-apple with the plugin, installs bin/nomad
@@ -121,8 +124,8 @@ slightly by machine and load.
 | Measurement | Value |
 |---|---|
 | Hot-loop heap allocations over 2400 ticks | **0** (`ALLOC_COUNT` delta with `COUNTING` around each tick) |
-| p50 tick latency | **0.216875 ms** (certificate; proof run receipt 0.227208 ms) |
-| p99 / max / mean tick latency | 0.34 ms / 0.495583 ms / 0.208757 ms |
+| p50 tick latency | **0.217083 ms** (certificate; proof run receipt 0.224125 ms) |
+| p99 / max / mean tick latency | 0.33525 ms / 0.482917 ms / 0.208591 ms |
 | Multi-hop topology | 32 nodes, ring + chords; chords drop/return dynamically; ticks 420..919 split `{0..15}` and `{16..31}`; heal at tick 920 |
 | Bundles originated / delivered | 86 / 86, 0 pending; 6583 simulated link-loss drops |
 | Authentication failures / replay rejects | 0 / 0 in the honest run |
@@ -165,7 +168,7 @@ inside the measured tick. The real UDP socket path is exercised separately by
 | `revcheck` | `fleet_step ↔ fleet_step_inv`, max \|Δ\| **0.000000** |
 | `rev_emit` | **6494 gates** (2 NOT, 4212 CNOT, 2280 Toffoli), 1984 wires, `garbage_bits_max` **0** |
 | `therm` | `gates 6494 garbage 0 bits Landauer 0.000e0 J`, pass |
-| `prove` (all inputs) | pass, **434 ms** in the proof run (< 15000 ms budget) |
+| `prove` (all inputs) | pass, **419 ms** in the proof run (< 15000 ms budget) |
 | `run` rollback | `rollback_max_abs_delta 0 exact 1` |
 
 ### Blind mission routing (`src/blind_route.cy`)
@@ -174,7 +177,7 @@ inside the measured tick. The real UDP socket path is exercised separately by
 |---|---|
 | `revcheck` | `route_blind ↔ route_blind_inv`, max \|Δ\| **0.000000** |
 | `rev_emit` | **7827 gates** (0 NOT, 4977 CNOT, 2850 Toffoli), 2112 wires, `garbage_bits_max` **0** |
-| `prove` (all inputs) | pass, **487 ms** (< 15000 ms budget) |
+| `prove` (all inputs) | pass, **456 ms** (< 15000 ms budget) |
 | `enc_rev` | faithful true, inverse_labels true, 128-bit labels, 85416 table entries, wrong-key label collisions **0**, verdict pass |
 | `flow` | pass; only declassification is `infer_route`; `main` return public |
 | `dp` | randomized response ε=0.5 × 3 composed sequentially to **ε=1.5** ≤ budget ε=2.0; pass |
@@ -192,6 +195,14 @@ inside the measured tick. The real UDP socket path is exercised separately by
   entries on the local chain.
 - Capability policy: `--allow=mesh,pcc` reports 2 capabilities and passes;
   `--deny=pcc` and `--pure` exit non-zero.
+- PCC attestation is hardware-backed by the Mac's Secure Enclave:
+  `nomad-se` creates/loads a P-256 Secure Enclave key (blob at
+  `~/.coyote-nomad/se_pcc.key`, mode 0600), `pccnode` signs the nonce
+  challenge, and the client verifies the signature before any secrets
+  cross. Both `attested_plan` and `sealed_plan` runs printed
+  `attestation=secure-enclave-p256 fingerprint=575f2a1823d424ac63b236f5f2605f4f1933b7988c3a2f479fe5c9901a19c8b6`.
+  Tampered messages and software-loopback attestations are refused. Pin a
+  fleet key with `COYOTE_PCC_SE_FINGERPRINT`.
 
 ### Deployed multi-process nodes (`nomad node`, `nomad send`)
 
@@ -257,10 +268,15 @@ unexpectedly succeeds.
   `byzantine-test`. The live quorum now runs across 32 UDP node processes
   with real encrypted vote frames. Neither is a proof against adaptive
   network adversaries.
-- ANE/Metal parity is verified locally by `oracle`. The remote PCC
-  attestation manifest is software-grade loopback, not a hardware quote.
-  `pcc enc fn` is witness-chained but not part of an oracle CPU-parity
-  claim. Reversible garbled evaluation is covered separately by `enc_rev`.
+- ANE/Metal parity is verified locally by `oracle`. Remote PCC
+  attestation is a P-256 signature from a Secure Enclave resident key on
+  this Mac, verified by the client before secrets cross. It is
+  hardware-backed key attestation, not a TPM-style measured-boot quote:
+  macOS does not expose a third-party remote attestation certificate
+  chain for Secure Enclave keys, so fleet identity needs a pinned
+  `COYOTE_PCC_SE_FINGERPRINT`. `pcc enc fn` is witness-chained but not
+  part of an oracle CPU-parity claim. Reversible garbled evaluation is
+  covered separately by `enc_rev`.
 - `src/blind_route.cy` uses synthetic coordinates and frozen default
   weights. It is not a trained perception model.
 - `witness/*.jsonl` and `witness/*.json` are generated artifacts and are
