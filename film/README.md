@@ -1,10 +1,12 @@
-# S.Y.N.A.P.S.E swarm film
+# S.Y.N.A.P.S.E and COYOTE-NOMAD films
 
-48-second 4K60 film for the S.Y.N.A.P.S.E drone-swarm launch post. It is
-generated from source in `render_swarm.rs` and `audio.rs` with the shared
-pure-Rust graphics core in `gfx.rs`, backplates in `assets/`, and font
-atlases in `fonts/`. There is no Python, no CUDA, and no external video
-editor.
+Two 48-second 4K60 films in one visual system. Both are generated from
+pure Rust source with the shared graphics core in `gfx.rs`, backplates in
+`assets/`, font atlases in `fonts/`, and the procedural soundtrack in
+`audio.rs`. There is no Python, no CUDA, and no external video editor.
+
+- `render_swarm.rs` — S.Y.N.A.P.S.E drone-swarm launch film.
+- `render_nomad.rs` — COYOTE-NOMAD mesh OS film.
 
 Scenes:
 
@@ -54,3 +56,28 @@ All on-screen numbers follow the launch copy and the verified coyote-nomad
 proof harness (0 allocations, 0.214 ms median tick, ~5,800 packets/s, 372
 adversarial packets, max \|DELTA\| 0, ANE/Metal parity 0.0). The 32-node
 signed-consensus proof suite lives in the parent directory.
+
+## COYOTE-NOMAD mesh OS film
+
+Scenes: no cloud / no leader / no Python hook; 22/32 signed Ed25519
+consensus and quarantine ring; 32 live encrypted UDP node processes;
+reversible fleet state (`fleet_state.cy`, 6,494 gates, 0 garbage bits,
+max \|DELTA\| 0.000000); delay-tolerant relay timeline (36 held across the
+partition, 86/86 delivered); ANE/Metal parity 0.0 plus Secure Enclave
+P-256 attestation; fail-closed proof panel (`ALL COYOTE-NOMAD PROOFS
+PASSED`); 32-node summary cards; `coyote-nomad` end card and repository
+URL.
+
+```sh
+rustc -O render_nomad.rs -o build/nomad_film
+./build/nomad_film build/coyote_nomad_film_4k60.mp4 3840 2160 60 48
+```
+
+Final render receipt on the Apple M4 host:
+
+- 48.00 s, 3840x2160, 60 fps, H.264 High, yuv420p, bt709.
+- AAC stereo 48 kHz, mean volume -18.0 dB, max volume -4.9 dB.
+- 2,880 frames rendered with 6 workers in 244.6 s.
+- File size 238 MB (41.3 Mb/s video).
+- SHA-256: `9b52350fbc51385f18a5713165e2356108956287783164b45ed6b59c342c10eb`
+- Desktop copy: `/Users/adamclark/Desktop/COYOTE-NOMAD_Film_4K60_2026.mp4`.
