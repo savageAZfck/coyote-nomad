@@ -3,6 +3,7 @@
 /coyote_out/
 /coyote_bench/
 /build/
+/film/build/
 witness/*.jsonl
 witness/*.json
 !witness/.gitkeep
