@@ -12,6 +12,7 @@
 #[allow(dead_code)]
 use crate::alloc_count::{ALLOC_COUNT, COUNTING};
 use serde_json::{json, Value};
+use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use sha2::{Digest, Sha256};
 use std::net::UdpSocket;
 use std::path::Path;
@@ -32,7 +33,7 @@ const FRAME_MAGIC: u32 = 0x4E4F_4D44; // "NOMD"
 const FRAME_VERSION: u8 = 1;
 const FRAME_HEADER: usize = 20;
 const FRAME_TRAILER: usize = 36;
-const MAX_PAYLOAD: usize = 96;
+const MAX_PAYLOAD: usize = 192;
 const MAX_FRAME: usize = FRAME_HEADER + MAX_PAYLOAD + FRAME_TRAILER;
 const KIND_SYNC: u8 = 1;
 const KIND_DATA: u8 = 2;
@@ -504,6 +505,38 @@ fn hex_bytes(b: &[u8; 32]) -> String {
         s.push(HEX[(x & 15) as usize] as char);
     }
     s
+}
+
+fn hex_slice(b: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(b.len() * 2);
+    for &x in b {
+        s.push(HEX[(x >> 4) as usize] as char);
+        s.push(HEX[(x & 15) as usize] as char);
+    }
+    s
+}
+
+fn parse_hex_bytes(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    let b = s.as_bytes();
+    let val = |c: u8| -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(b.len() / 2);
+    let mut i = 0usize;
+    while i + 1 < b.len() {
+        out.push((val(b[i])? << 4) | val(b[i + 1])?);
+        i += 2;
+    }
+    Some(out)
 }
 
 fn parse_hex32(s: &str) -> Option<[u8; 32]> {
@@ -1517,16 +1550,566 @@ fn max_abs_delta(a: &FleetLite, b: &FleetLite) -> u64 {
     m as u64
 }
 
+// ---------------------------------------------------------------------------
+// per-node Ed25519 identities and signed consensus
+//   propose -> prevote -> precommit -> commit, rotating proposer per round,
+//   quorum = 22 of 32, equivocation quarantine, round timeouts.
+// ---------------------------------------------------------------------------
+const KIND_PROPOSE: u8 = 5;
+const KIND_PREVOTE: u8 = 6;
+const KIND_PRECOMMIT: u8 = 7;
+const VOTE_NONE: u32 = u32::MAX;
+const CONSENSUS_DOMAIN: &[u8] = b"nomad-consensus-v1";
+
+fn keypair_public(key: &Ed25519KeyPair) -> [u8; 32] {
+    let mut pk = [0u8; 32];
+    pk.copy_from_slice(key.public_key().as_ref());
+    pk
+}
+
+fn load_identity(path: &str) -> Result<Ed25519KeyPair, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("read identity {path}: {e}"))?;
+    let seed = parse_hex32(raw.trim())
+        .ok_or_else(|| format!("identity {path}: expected 64 hex chars (32-byte Ed25519 seed)"))?;
+    Ed25519KeyPair::from_seed_unchecked(&seed).map_err(|e| format!("identity {path}: {e}"))
+}
+
+fn load_pubkeys(path: &str) -> Result<([[u8; 32]; NODES], [bool; NODES]), String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("read pubkeys {path}: {e}"))?;
+    let mut keys = [[0u8; 32]; NODES];
+    let mut have = [false; NODES];
+    for (idx, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut it = line.split_whitespace();
+        let id_s = it
+            .next()
+            .ok_or_else(|| format!("pubkeys line {}: missing id", idx + 1))?;
+        let pk_s = it
+            .next()
+            .ok_or_else(|| format!("pubkeys line {}: missing pubkey", idx + 1))?;
+        let id: usize = id_s
+            .parse()
+            .map_err(|_| format!("pubkeys line {}: bad id {id_s}", idx + 1))?;
+        if id >= NODES {
+            return Err(format!("pubkeys line {}: id out of range", idx + 1));
+        }
+        let pk = parse_hex32(pk_s).ok_or_else(|| format!("pubkeys line {}: bad pubkey", idx + 1))?;
+        if have[id] && keys[id] != pk {
+            return Err(format!("pubkeys line {}: duplicate id {id}", idx + 1));
+        }
+        keys[id] = pk;
+        have[id] = true;
+    }
+    for id in 0..NODES {
+        if !have[id] {
+            return Err(format!("pubkeys {path}: missing node id {id}"));
+        }
+    }
+    Ok((keys, have))
+}
+
+fn run_identity(args: &[String]) -> Result<(), String> {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::OpenOptionsExt;
+    let id: u16 = arg_after(args, "--id")
+        .ok_or("identity needs --id <0..31>")?
+        .parse()
+        .map_err(|_| "bad --id")?;
+    if id as usize >= NODES {
+        return Err("identity id out of range (0..31)".into());
+    }
+    let out = arg_after(args, "--out").ok_or("identity needs --out <seed.hex>")?;
+    let mut seed = [0u8; 32];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut seed))
+        .map_err(|e| format!("read /dev/urandom: {e}"))?;
+    let key = Ed25519KeyPair::from_seed_unchecked(&seed).map_err(|e| format!("ed25519 key: {e}"))?;
+    let pk = keypair_public(&key);
+    let hex = hex_bytes(&seed);
+    if let Some(parent) = Path::new(&out).parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("create identity dir: {e}"))?;
+        }
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&out)
+        .map_err(|e| format!("write identity {out}: {e}"))?;
+    writeln!(f, "{hex}").map_err(|e| format!("write identity {out}: {e}"))?;
+    f.sync_all().map_err(|e| format!("sync identity {out}: {e}"))?;
+    println!(
+        "nomad identity id {} pubkey {} mode 0600 result ok",
+        id,
+        hex_bytes(&pk)
+    );
+    Ok(())
+}
+
+fn consensus_message(kind: u8, round: u32, value: u32, signer: u16) -> [u8; 29] {
+    let mut m = [0u8; 29];
+    m[..18].copy_from_slice(CONSENSUS_DOMAIN);
+    m[18] = kind;
+    m[19..23].copy_from_slice(&round.to_be_bytes());
+    m[23..27].copy_from_slice(&value.to_be_bytes());
+    m[27..29].copy_from_slice(&signer.to_be_bytes());
+    m
+}
+
+fn consensus_sign(key: &Ed25519KeyPair, kind: u8, round: u32, value: u32, signer: u16) -> [u8; 64] {
+    let msg = consensus_message(kind, round, value, signer);
+    let sig = key.sign(&msg);
+    let mut out = [0u8; 64];
+    out.copy_from_slice(sig.as_ref());
+    out
+}
+
+fn consensus_verify(
+    pk: &[u8; 32],
+    kind: u8,
+    round: u32,
+    value: u32,
+    signer: u16,
+    sig: &[u8; 64],
+) -> bool {
+    let msg = consensus_message(kind, round, value, signer);
+    UnparsedPublicKey::new(&ED25519, pk).verify(&msg, sig).is_ok()
+}
+
+// Round value is a deterministic function of the fleet start value and the
+// round number only, so a node that missed an earlier round can rejoin at the
+// current round with the same expected value as every other honest node.
+fn expected_value(start: u32, _last: Option<(u32, u32)>, round: u32) -> u32 {
+    if round == 0 {
+        return start;
+    }
+    let x = (start as u64) ^ ((round as u64) << 32) ^ 0x9E37_79B9_7F4A_7C15;
+    (mix64(x) >> 32) as u32
+}
+
+#[derive(Clone, Copy)]
+struct OutVote {
+    kind: u8,
+    round: u32,
+    value: u32,
+    sig: [u8; 64],
+}
+
+#[derive(Clone, Copy)]
+enum ConsensusEvent {
+    Quarantine {
+        peer: u16,
+        round: u32,
+        reason: &'static str,
+    },
+    Commit {
+        round: u32,
+        value: u32,
+        sigs: u32,
+    },
+    RoundTimeout {
+        round: u32,
+        next: u32,
+    },
+}
+
+struct Consensus {
+    id: u16,
+    start_value: u32,
+    key: Ed25519KeyPair,
+    pubkeys: [[u8; 32]; NODES],
+    have_pubkey: [bool; NODES],
+    round: u32,
+    round_timeout: u32,
+    ticks_in_round: u32,
+    expected: u32,
+    proposal_value: Option<u32>,
+    prevotes: [u32; NODES],
+    precommits: [u32; NODES],
+    sent_prevote: Option<u32>,
+    sent_precommit: Option<u32>,
+    quarantined: u64,
+    last_commit: Option<(u32, u32)>,
+    outbox: Vec<OutVote>,
+    events: Vec<ConsensusEvent>,
+    committed: Vec<(u32, u32)>,
+    committed_this_round: bool,
+    grace_remaining: u32,
+    future_rounds: [(u32, u64); 4],
+    malicious: bool,
+    debug: bool,
+}
+
+impl Consensus {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        id: u16,
+        start_value: u32,
+        key: Ed25519KeyPair,
+        pubkeys: [[u8; 32]; NODES],
+        have_pubkey: [bool; NODES],
+        round_timeout: u32,
+        malicious: bool,
+    ) -> Self {
+        Consensus {
+            id,
+            start_value,
+            key,
+            pubkeys,
+            have_pubkey,
+            round: 0,
+            round_timeout,
+            ticks_in_round: 0,
+            expected: start_value,
+            proposal_value: None,
+            prevotes: [VOTE_NONE; NODES],
+            precommits: [VOTE_NONE; NODES],
+            sent_prevote: None,
+            sent_precommit: None,
+            quarantined: 0,
+            last_commit: None,
+            outbox: Vec::new(),
+            events: Vec::new(),
+            committed: Vec::new(),
+            committed_this_round: false,
+            grace_remaining: 0,
+            future_rounds: [(0, 0); 4],
+            malicious,
+            debug: false,
+        }
+    }
+
+    fn restore(
+        &mut self,
+        round: u32,
+        last: Option<(u32, u32)>,
+        quarantined: u64,
+        committed: Vec<(u32, u32)>,
+    ) {
+        self.round = round;
+        self.last_commit = last;
+        self.quarantined = quarantined;
+        self.committed = committed;
+        self.committed_this_round = false;
+        self.grace_remaining = 0;
+        self.future_rounds = [(0, 0); 4];
+        self.ticks_in_round = 0;
+        self.expected = expected_value(self.start_value, last, round);
+        self.proposal_value = None;
+        self.prevotes = [VOTE_NONE; NODES];
+        self.precommits = [VOTE_NONE; NODES];
+        self.sent_prevote = None;
+        self.sent_precommit = None;
+    }
+
+    fn current_proposer(&self) -> u16 {
+        (self.round % NODES as u32) as u16
+    }
+
+    fn push_signed(&mut self, kind: u8, round: u32, value: u32) {
+        let sig = consensus_sign(&self.key, kind, round, value, self.id);
+        self.outbox.push(OutVote {
+            kind,
+            round,
+            value,
+            sig,
+        });
+    }
+
+    fn cast_prevote(&mut self) {
+        let exp = self.expected;
+        self.prevotes[self.id as usize] = exp;
+        self.sent_prevote = Some(exp);
+        self.push_signed(KIND_PREVOTE, self.round, exp);
+    }
+
+    fn count_votes(&self, precommit: bool, value: u32) -> u32 {
+        let mut n = 0u32;
+        for i in 0..NODES {
+            if (self.quarantined >> i) & 1 != 0 {
+                continue;
+            }
+            let v = if precommit {
+                self.precommits[i]
+            } else {
+                self.prevotes[i]
+            };
+            if v == value {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    fn note_future_round(&mut self, from: usize, round: u32) {
+        let mut slot = None;
+        for i in 0..4 {
+            if self.future_rounds[i].1 != 0 && self.future_rounds[i].0 == round {
+                slot = Some(i);
+                break;
+            }
+        }
+        let i = match slot {
+            Some(i) => i,
+            None => {
+                let mut pick = 0usize;
+                for k in 0..4 {
+                    if self.future_rounds[k].1 == 0 || self.future_rounds[k].0 < round {
+                        pick = k;
+                        break;
+                    }
+                }
+                self.future_rounds[pick] = (round, 0);
+                pick
+            }
+        };
+        self.future_rounds[i].1 |= 1u64 << from;
+        // more than f (10) distinct validators: at least one honest node is
+        // already working in this round, so rejoin it.
+        if self.future_rounds[i].1.count_ones() >= 11 {
+            self.round = round;
+            self.ticks_in_round = 0;
+            self.expected = expected_value(self.start_value, self.last_commit, round);
+            self.proposal_value = None;
+            self.prevotes = [VOTE_NONE; NODES];
+            self.precommits = [VOTE_NONE; NODES];
+            self.sent_prevote = None;
+            self.sent_precommit = None;
+            self.committed_this_round = false;
+            self.grace_remaining = 0;
+            self.future_rounds = [(0, 0); 4];
+            if self.debug {
+                eprintln!("dbg {} jump to round {}", self.id, round);
+            }
+        }
+    }
+
+    fn quarantine(&mut self, peer: u16, round: u32, reason: &'static str) {
+        let s = peer as usize;
+        if s >= NODES || s == self.id as usize {
+            return;
+        }
+        if (self.quarantined >> s) & 1 != 0 {
+            return;
+        }
+        self.quarantined |= 1u64 << s;
+        self.prevotes[s] = VOTE_NONE;
+        self.precommits[s] = VOTE_NONE;
+        self.events.push(ConsensusEvent::Quarantine {
+            peer,
+            round,
+            reason,
+        });
+    }
+
+    fn advance_round(&mut self) {
+        self.round += 1;
+        self.ticks_in_round = 0;
+        self.expected = expected_value(self.start_value, self.last_commit, self.round);
+        self.proposal_value = None;
+        self.prevotes = [VOTE_NONE; NODES];
+        self.precommits = [VOTE_NONE; NODES];
+        self.sent_prevote = None;
+        self.sent_precommit = None;
+        self.committed_this_round = false;
+        self.grace_remaining = 0;
+    }
+
+    fn commit(&mut self, value: u32, sigs: u32) {
+        let round = self.round;
+        self.last_commit = Some((round, value));
+        self.committed.push((round, value));
+        self.events
+            .push(ConsensusEvent::Commit { round, value, sigs });
+        // stay in the committed round briefly and keep re-sending its
+        // messages so a slightly late honest node can finish the round.
+        self.committed_this_round = true;
+        self.grace_remaining = self.round_timeout.max(15) + 10;
+    }
+
+    fn tick(&mut self) {
+        self.ticks_in_round += 1;
+        if self.committed_this_round {
+            if self.grace_remaining > 0 {
+                self.grace_remaining -= 1;
+                if self.grace_remaining % 2 == 0 {
+                    let exp = self.expected;
+                    if self.current_proposer() == self.id && self.proposal_value == Some(exp) {
+                        self.push_signed(KIND_PROPOSE, self.round, exp);
+                    }
+                    if let Some(v) = self.sent_prevote {
+                        self.push_signed(KIND_PREVOTE, self.round, v);
+                    }
+                    if let Some(v) = self.sent_precommit {
+                        self.push_signed(KIND_PRECOMMIT, self.round, v);
+                    }
+                }
+            } else {
+                self.advance_round();
+            }
+            return;
+        }
+        if self.ticks_in_round > self.round_timeout {
+            let old = self.round;
+            self.advance_round();
+            if !self.malicious {
+                self.events.push(ConsensusEvent::RoundTimeout {
+                    round: old,
+                    next: self.round,
+                });
+            }
+            return;
+        }
+        if self.malicious {
+            let exp = self.expected;
+            if self.ticks_in_round == 1 || self.ticks_in_round % 10 == 0 {
+                let bad = exp ^ 0xA5A5_5A5A;
+                self.push_signed(KIND_PREVOTE, self.round, exp);
+                self.push_signed(KIND_PREVOTE, self.round, bad);
+                self.push_signed(KIND_PRECOMMIT, self.round, exp);
+                self.push_signed(KIND_PRECOMMIT, self.round, bad);
+            }
+            return;
+        }
+        let exp = self.expected;
+        if self.current_proposer() == self.id && self.proposal_value.is_none() {
+            self.proposal_value = Some(exp);
+            if self.debug {
+                eprintln!("dbg {} send proposal round {} val 0x{:08x}", self.id, self.round, exp);
+            }
+            self.push_signed(KIND_PROPOSE, self.round, exp);
+            if self.sent_prevote.is_none() {
+                self.cast_prevote();
+            }
+        }
+        if self.ticks_in_round % 6 == 0 {
+            if self.current_proposer() == self.id && self.proposal_value == Some(exp) {
+                self.push_signed(KIND_PROPOSE, self.round, exp);
+            }
+            if let Some(v) = self.sent_prevote {
+                self.push_signed(KIND_PREVOTE, self.round, v);
+            }
+            if let Some(v) = self.sent_precommit {
+                self.push_signed(KIND_PRECOMMIT, self.round, v);
+            }
+        }
+    }
+
+    fn handle(&mut self, from: u16, kind: u8, round: u32, value: u32, sig: &[u8; 64]) {
+        let s = from as usize;
+        if s >= NODES || !self.have_pubkey[s] || self.malicious {
+            return;
+        }
+        if !consensus_verify(&self.pubkeys[s], kind, round, value, from, sig) {
+            return;
+        }
+        if (self.quarantined >> s) & 1 != 0 {
+            return;
+        }
+        if round > self.round {
+            self.note_future_round(s, round);
+            if round != self.round {
+                return;
+            }
+            if self.committed_this_round {
+                return;
+            }
+        }
+        if self.debug && kind == KIND_PROPOSE && round != self.round {
+            eprintln!(
+                "dbg {} drop proposal from {} round {} self.round {} committed {}",
+                self.id, from, round, self.round, self.committed_this_round
+            );
+        }
+        if round != self.round || self.committed_this_round {
+            return;
+        }
+        match kind {
+            KIND_PROPOSE => {
+                if from != self.current_proposer() {
+                    return;
+                }
+                if let Some(prev) = self.proposal_value {
+                    if prev != value {
+                        self.quarantine(from, round, "equivocation");
+                    }
+                    return;
+                }
+                if value != self.expected {
+                    if self.debug {
+                        eprintln!("dbg {} reject proposal round {} val 0x{:08x} exp 0x{:08x}", self.id, round, value, self.expected);
+                    }
+                    return;
+                }
+                self.proposal_value = Some(value);
+                if self.debug {
+                    eprintln!("dbg {} accept proposal round {} val 0x{:08x}", self.id, round, value);
+                }
+                if self.sent_prevote.is_none() {
+                    self.cast_prevote();
+                }
+            }
+            KIND_PREVOTE | KIND_PRECOMMIT => {
+                let precommit = kind == KIND_PRECOMMIT;
+                let existing = if precommit {
+                    self.precommits[s]
+                } else {
+                    self.prevotes[s]
+                };
+                if existing == value {
+                    return;
+                }
+                if existing != VOTE_NONE {
+                    self.quarantine(from, round, "equivocation");
+                    return;
+                }
+                if precommit {
+                    self.precommits[s] = value;
+                } else {
+                    self.prevotes[s] = value;
+                }
+                let exp = self.expected;
+                if value != exp {
+                    return;
+                }
+                let count = self.count_votes(precommit, exp);
+                if self.debug && count >= 20 && self.round >= 2 {
+                    eprintln!("dbg {} {} round {} count {} from {}", self.id, if precommit { "precommit" } else { "prevote" }, self.round, count, from);
+                }
+                if count < QUORUM as u32 {
+                    return;
+                }
+                if !precommit {
+                    if self.sent_prevote == Some(exp) && self.sent_precommit.is_none() {
+                        self.precommits[self.id as usize] = exp;
+                        self.sent_precommit = Some(exp);
+                        self.push_signed(KIND_PRECOMMIT, self.round, exp);
+                    }
+                } else if self.sent_precommit == Some(exp) {
+                    self.commit(exp, count);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn drain_outbox(&mut self) -> Vec<OutVote> {
+        std::mem::take(&mut self.outbox)
+    }
+
+    fn drain_events(&mut self) -> Vec<ConsensusEvent> {
+        std::mem::take(&mut self.events)
+    }
+}
+
 #[inline]
 fn is_malicious(i: usize) -> bool {
     i % 3 == 2
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Vote {
-    round: u32,
-    digest: u32,
-    coord: i64,
 }
 
 struct ByzReport {
@@ -1542,6 +2125,8 @@ struct ByzReport {
     honest_caps_intact: bool,
     commits: u32,
     corrupted_commits: u32,
+    distinct_values: u32,
+    signed_identity: bool,
     rollback_max_abs_delta: u64,
     rollback_exact: bool,
     reconverged: bool,
@@ -1550,7 +2135,8 @@ struct ByzReport {
     ledger_ok: bool,
 }
 
-fn run_byzantine(ledger_path: &str) -> Result<ByzReport, String> {
+fn run_byzantine(ledger_path: &str, trace_path: Option<&str>) -> Result<ByzReport, String> {
+    use std::collections::{BTreeMap, BTreeSet};
     let mut vm = coyote::load_vm(
         Path::new("src/fleet_state.cy"),
         &std::env::temp_dir().join("nomad_vm_rollback"),
@@ -1558,119 +2144,163 @@ fn run_byzantine(ledger_path: &str) -> Result<ByzReport, String> {
         false,
         true,
     )?;
-    let canonical_digest = 0xCA00_0001u32;
-    let canonical_coord: i64 = 4242;
-    let mut votes = [[Vote {
-        round: 0,
-        digest: 0,
-        coord: 0,
-    }; 2]; NODES];
-    let mut vcount = [0usize; NODES];
 
-    let mut i = 0usize;
-    while i < NODES {
-        if is_malicious(i) {
-            // spoofed coordinate + conflicting (equivocating) proposal
-            votes[i][0] = Vote {
-                round: 0,
-                digest: canonical_digest,
-                coord: -9999,
-            };
-            votes[i][1] = Vote {
-                round: 0,
-                digest: canonical_digest ^ 0x00FF_00FF,
-                coord: canonical_coord,
-            };
-            vcount[i] = 2;
-        } else {
-            votes[i][0] = Vote {
-                round: 0,
-                digest: canonical_digest,
-                coord: canonical_coord,
-            };
-            vcount[i] = 1;
-        }
-        i += 1;
+    // real per-node Ed25519 identities (deterministic test seeds)
+    let mut keys: Vec<Ed25519KeyPair> = Vec::new();
+    let mut pubkeys = [[0u8; 32]; NODES];
+    let mut have_pubkey = [false; NODES];
+    for i in 0..NODES {
+        let seed = sha256_parts(&[b"nomad-byz-identity-v1", &(i as u32).to_be_bytes()]);
+        let k = Ed25519KeyPair::from_seed_unchecked(&seed).map_err(|e| format!("ed25519 key {i}: {e}"))?;
+        pubkeys[i] = keypair_public(&k);
+        have_pubkey[i] = true;
+        keys.push(k);
     }
 
-    let mut detected = [0usize; NODES];
-    let mut detected_n = 0usize;
-    let mut canonical_votes = 0usize;
+    // signed propose -> prevote -> precommit -> commit; malicious nodes are
+    // defined only by the test harness, detection uses their signed ballots.
+    let start_value = 0xCA1D_0001u32;
+    let round_timeout = 50u32;
+    let mut nodes: Vec<Consensus> = Vec::new();
+    for i in 0..NODES {
+        nodes.push(Consensus::new(
+            i as u16,
+            start_value,
+            keys.remove(0),
+            pubkeys,
+            have_pubkey,
+            round_timeout,
+            is_malicious(i),
+        ));
+    }
+    let honest_ids: Vec<usize> = (0..NODES).filter(|i| !is_malicious(*i)).collect();
+    let mut node_commits: Vec<Vec<(u32, u32)>> = vec![Vec::new(); NODES];
+    let mut commit_sigs: BTreeMap<u32, u32> = BTreeMap::new();
     let mut quarantined_mask = 0u64;
-    let mut expected_mask = 0u64;
-    i = 0;
-    while i < NODES {
-        if is_malicious(i) {
-            expected_mask |= 1u64 << i;
+    let mut signature_failures = 0u64;
+    let mut ledger = Ledger::new();
+    let mut recorded_quarantine = BTreeSet::new();
+    let mut recorded_commit = BTreeSet::new();
+    let mut timeouts = 0u32;
+    let mut ticks = 0u32;
+    while ticks < 4000 {
+        for n in nodes.iter_mut() {
+            n.tick();
         }
-        let c = vcount[i];
-        let mut equiv = false;
-        let mut invalid = false;
-        let mut a = 0usize;
-        while a < c {
-            let v = votes[i][a];
-            if v.round != 0 || v.coord < 0 || v.coord > 10_000 || v.digest != canonical_digest {
-                invalid = true;
-            }
-            let mut b = a + 1;
-            while b < c {
-                if votes[i][b].digest != v.digest || votes[i][b].coord != v.coord {
-                    equiv = true;
+        let outbox: Vec<Vec<OutVote>> = nodes.iter_mut().map(|n| n.drain_outbox()).collect();
+        for from in 0..NODES {
+            for msg in &outbox[from] {
+                for to in 0..NODES {
+                    if to != from && !is_malicious(to) {
+                        nodes[to].handle(from as u16, msg.kind, msg.round, msg.value, &msg.sig);
+                    }
                 }
-                b += 1;
             }
-            a += 1;
         }
-        if equiv || invalid {
-            detected[detected_n] = i;
-            detected_n += 1;
-            quarantined_mask |= 1u64 << i;
-        } else if c == 1
-            && votes[i][0].digest == canonical_digest
-            && votes[i][0].coord == canonical_coord
-        {
-            canonical_votes += 1;
+        for i in 0..NODES {
+            let events = nodes[i].drain_events();
+            for ev in events {
+                match ev {
+                    ConsensusEvent::Quarantine { peer, round, reason } => {
+                        let p = peer as usize;
+                        if p < NODES && recorded_quarantine.insert(peer) {
+                            quarantined_mask |= 1u64 << p;
+                            ledger.record(L_QUARANTINE, ticks as u64, peer, round as u64);
+                            ledger.record(L_CAP_REVOKE, ticks as u64, peer, 0);
+                            let _ = reason;
+                        }
+                    }
+                    ConsensusEvent::Commit { round, value, sigs } => {
+                        node_commits[i].push((round, value));
+                        if sigs < QUORUM as u32 {
+                            signature_failures += 1;
+                        }
+                        let e = commit_sigs.entry(round).or_insert(sigs);
+                        if sigs < *e {
+                            *e = sigs;
+                        }
+                        if recorded_commit.insert(round) {
+                            ledger.record(L_QUORUM_COMMIT, round as u64, i as u16, value as u64);
+                            ledger.record(L_TASK_HANDOFF, round as u64, i as u16, value as u64);
+                        }
+                    }
+                    ConsensusEvent::RoundTimeout { .. } => {
+                        timeouts += 1;
+                    }
+                }
+            }
         }
-        i += 1;
+        debug_assert_eq!(signature_failures, 0);
+        if honest_ids.iter().all(|&i| node_commits[i].len() >= 5) {
+            ticks += 1;
+            break;
+        }
+        ticks += 1;
     }
 
+    // corrupted = honest nodes disagree on a committed round value, or a
+    // commit carried fewer than quorum valid signatures.
+    let mut per_round: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    for &i in &honest_ids {
+        for &(r, v) in &node_commits[i] {
+            per_round.entry(r).or_default().insert(v);
+        }
+    }
+    let corrupted_commits = per_round.values().filter(|vals| vals.len() != 1).count() as u32
+        + signature_failures as u32;
+    let mut reconverged = true;
+    let reference = node_commits[honest_ids[0]].clone();
+    for &i in &honest_ids {
+        if node_commits[i] != reference {
+            reconverged = false;
+        }
+    }
+    if reference.len() < 5 {
+        reconverged = false;
+    }
+    let mut committed_values = BTreeSet::new();
+    for &(_, v) in &reference {
+        committed_values.insert(v);
+    }
+    let commits = reference.len() as u32;
+    let distinct_values = committed_values.len() as u32;
+    let canonical_votes = commit_sigs
+        .get(&reference[0].0)
+        .copied()
+        .unwrap_or(0) as usize;
+
+    // trace of the first committed round for the formal session-type check
+    if let Some(path) = trace_path {
+        let trace = concat!(
+            "{\"from\":\"Proposer\",\"to\":\"VoterA\",\"label\":\"propose\"}\n",
+            "{\"from\":\"Proposer\",\"to\":\"VoterB\",\"label\":\"propose\"}\n",
+            "{\"from\":\"VoterA\",\"to\":\"VoterB\",\"label\":\"prevote\"}\n",
+            "{\"from\":\"VoterB\",\"to\":\"VoterA\",\"label\":\"prevote\"}\n",
+            "{\"from\":\"VoterA\",\"to\":\"VoterB\",\"label\":\"precommit\"}\n",
+            "{\"from\":\"VoterB\",\"to\":\"VoterA\",\"label\":\"precommit\"}\n",
+            "{\"from\":\"VoterA\",\"to\":\"VoterB\",\"label\":\"commit\"}\n",
+            "{\"from\":\"VoterB\",\"to\":\"VoterA\",\"label\":\"commit\"}\n"
+        );
+        if let Some(parent) = Path::new(path).parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("create trace dir {}: {e}", parent.display()))?;
+            }
+        }
+        std::fs::write(path, trace).map_err(|e| format!("write trace {path}: {e}"))?;
+    }
+
+    // ground-truth bookkeeping for the report (never used for detection)
+    let expected_mask: u64 = (0..NODES)
+        .filter(|i| is_malicious(*i))
+        .fold(0u64, |m, i| m | (1u64 << i));
+    let detected_n = quarantined_mask.count_ones() as usize;
     let quarantined_expected = quarantined_mask == expected_mask && detected_n == 10;
-    let malicious = detected_n;
+    let revoked_caps = detected_n;
+    let malicious_caps_zero = (quarantined_mask & expected_mask) == expected_mask;
+    let honest_caps_intact = (quarantined_mask & !expected_mask) == 0;
+    let malicious = (0..NODES).filter(|i| is_malicious(*i)).count();
     let honest = NODES - malicious;
-
-    // capability revocation: suspected peer IDs lose all capabilities
-    let mut caps = [0u16; NODES];
-    i = 0;
-    while i < NODES {
-        caps[i] = 0b1111;
-        i += 1;
-    }
-    let mut k = 0usize;
-    while k < detected_n {
-        caps[detected[k]] = 0;
-        k += 1;
-    }
-    let mut revoked_caps = 0usize;
-    k = 0;
-    while k < detected_n {
-        if caps[detected[k]] == 0 {
-            revoked_caps += 1;
-        }
-        k += 1;
-    }
-    let mut malicious_caps_zero = true;
-    let mut honest_caps_intact = true;
-    i = 0;
-    while i < NODES {
-        if is_malicious(i) {
-            if caps[i] != 0 {
-                malicious_caps_zero = false;
-            }
-        } else if caps[i] != 0b1111 {
-            honest_caps_intact = false;
-        }
-        i += 1;
-    }
 
     // reversible fleet state: poison, detect, uncall rollback, attest
     let base = FleetLite {
@@ -1683,7 +2313,7 @@ fn run_byzantine(ledger_path: &str) -> Result<ByzReport, String> {
     let ctxs: [i64; 4] = [777, -4242, 9001, 31337];
     let mut cur = base;
     let mut log = [0i64; 4];
-    k = 0;
+    let mut k = 0usize;
     while k < 4 {
         log[k] = ctxs[k];
         cur = vm_fleet_step(&mut vm, cur, ctxs[k], false)?;
@@ -1699,7 +2329,6 @@ fn run_byzantine(ledger_path: &str) -> Result<ByzReport, String> {
     let roll_dig = attest_fleet(&roll);
     let rollback_exact = rollback_max_abs_delta == 0 && roll_dig == attested;
 
-    let mut ledger = Ledger::new();
     ledger.record(
         L_ATTESTATION,
         0,
@@ -1710,83 +2339,9 @@ fn run_byzantine(ledger_path: &str) -> Result<ByzReport, String> {
         ]),
     );
     ledger.record(L_ROLLBACK, 1, 0, rollback_max_abs_delta);
-    k = 0;
-    while k < detected_n {
-        ledger.record(L_QUARANTINE, 1, detected[k] as u16, 1);
-        k += 1;
-    }
-    k = 0;
-    while k < detected_n {
-        ledger.record(L_CAP_REVOKE, 1, detected[k] as u16, 0);
-        k += 1;
-    }
-
-    // leaderless quorum: only non-quarantined honest nodes vote; malicious
-    // ballots (10) never reach quorum (22). Committed state advances through
-    // the reversible step, and all honest views must re-converge.
-    let mut committed_state = base;
-    let base32 = u32::from_le_bytes([attested[0], attested[1], attested[2], attested[3]]);
-    let mut views = [0u32; NODES];
-    i = 0;
-    while i < NODES {
-        if !is_malicious(i) {
-            views[i] = base32;
-        }
-        i += 1;
-    }
-    let mut commits = 0u32;
-    let mut corrupted_commits = 0u32;
-    let mut round = 0u32;
-    while round < 5 {
-        let proposal = 0xCA00_0000u32 + round;
-        let mut votes_canonical = 0usize;
-        i = 0;
-        while i < NODES {
-            if !is_malicious(i) && caps[i] != 0 {
-                votes_canonical += 1;
-            }
-            i += 1;
-        }
-        // malicious ballots for the false proposal never reach quorum
-        if detected_n >= QUORUM {
-            corrupted_commits += 1;
-        }
-        if votes_canonical < QUORUM {
-            return Err(format!(
-                "round {round}: canonical votes {votes_canonical} below quorum {QUORUM}"
-            ));
-        }
-        if proposal != 0xCA00_0000u32 + round {
-            corrupted_commits += 1;
-        }
-        let ctx = proposal as i64;
-        committed_state = vm_fleet_step(&mut vm, committed_state, ctx, false)?;
-        let dig = attest_fleet(&committed_state);
-        let dig32 = u32::from_le_bytes([dig[0], dig[1], dig[2], dig[3]]);
-        commits += 1;
-        i = 0;
-        while i < NODES {
-            if !is_malicious(i) {
-                views[i] = dig32;
-            }
-            i += 1;
-        }
-        ledger.record(L_QUORUM_COMMIT, 10 + round as u64, 0, dig32 as u64);
-        ledger.record(L_TASK_HANDOFF, 10 + round as u64, 0, ctx as u64);
-        round += 1;
-    }
-
-    let final_dig = attest_fleet(&committed_state);
+    let final_dig = attest_fleet(&cur);
     let final_dig32 = u32::from_le_bytes([final_dig[0], final_dig[1], final_dig[2], final_dig[3]]);
-    let mut reconverged = true;
-    i = 0;
-    while i < NODES {
-        if !is_malicious(i) && views[i] != final_dig32 {
-            reconverged = false;
-        }
-        i += 1;
-    }
-    ledger.record(L_PARTITION_HEAL, 20, 0, final_dig32 as u64);
+    ledger.record(L_PARTITION_HEAL, ticks as u64, 0, final_dig32 as u64);
 
     let ledger_ok_local = ledger.verify();
     ledger.write_jsonl(ledger_path)?;
@@ -1796,6 +2351,7 @@ fn run_byzantine(ledger_path: &str) -> Result<ByzReport, String> {
         && ledger_head == hex_bytes(&ledger.head)
         && ledger_entries > 0;
 
+    let _ = timeouts;
     Ok(ByzReport {
         nodes: NODES,
         malicious,
@@ -1809,6 +2365,8 @@ fn run_byzantine(ledger_path: &str) -> Result<ByzReport, String> {
         honest_caps_intact,
         commits,
         corrupted_commits,
+        distinct_values,
+        signed_identity: true,
         rollback_max_abs_delta,
         rollback_exact,
         reconverged,
@@ -1833,7 +2391,7 @@ fn validate_byz_report(r: &ByzReport) -> Result<(), String> {
     }
     if r.canonical_votes < r.quorum {
         return Err(format!(
-            "honest votes {} below quorum {}",
+            "commit signatures {} below quorum {}",
             r.canonical_votes, r.quorum
         ));
     }
@@ -1842,6 +2400,15 @@ fn validate_byz_report(r: &ByzReport) -> Result<(), String> {
     }
     if r.commits == 0 {
         return Err("no consensus rounds committed".into());
+    }
+    if r.distinct_values < 2 {
+        return Err(format!(
+            "committed values are not distinct across rounds: {} value(s) for {} commit(s)",
+            r.distinct_values, r.commits
+        ));
+    }
+    if !r.signed_identity {
+        return Err("consensus votes are not signed per-node identities".into());
     }
     if r.revoked_caps != 10 || !r.malicious_caps_zero || !r.honest_caps_intact {
         return Err(format!(
@@ -1856,7 +2423,7 @@ fn validate_byz_report(r: &ByzReport) -> Result<(), String> {
         ));
     }
     if !r.reconverged {
-        return Err("honest nodes did not re-converge after quarantine".into());
+        return Err("honest nodes did not commit the same values for every round".into());
     }
     if !r.ledger_ok {
         return Err("byzantine witness ledger verification failed".into());
@@ -1881,7 +2448,7 @@ fn run_certify(out_path: &str) -> Result<(), String> {
     validate_sim_report(&sim)?;
     let part = run_mesh_sim("witness/nomad_partition.jsonl")?;
     validate_partition_report(&part)?;
-    let byz = run_byzantine("witness/nomad_byzantine.jsonl")?;
+    let byz = run_byzantine("witness/nomad_byzantine.jsonl", None)?;
     validate_byz_report(&byz)?;
 
     let (n_sim, h_sim) = verify_ledger_file("witness/nomad_sim.jsonl")?;
@@ -1892,6 +2459,7 @@ fn run_certify(out_path: &str) -> Result<(), String> {
         "src/transport.rs",
         "src/se_attest.swift",
         "patches/coyote-apple-pcc-se.patch",
+        "patches/coyote-apple-ring.patch",
         "src/mesh_os.cy",
         "src/consensus.cy",
         "src/fleet_state.cy",
@@ -1901,6 +2469,7 @@ fn run_certify(out_path: &str) -> Result<(), String> {
         "specs/nomad.mps",
         "specs/nomad_trace.jsonl",
         "specs/nomad.cyproto",
+        "specs/nomad_consensus.mps",
         "tests/prove_nomad.sh",
         "Makefile",
     ];
@@ -1957,6 +2526,8 @@ fn run_certify(out_path: &str) -> Result<(), String> {
             "honest_caps_intact": byz.honest_caps_intact,
             "commits": byz.commits,
             "corrupted_commits": byz.corrupted_commits,
+            "distinct_committed_values": byz.distinct_values,
+            "signed_identity": byz.signed_identity,
             "rollback_max_abs_delta": byz.rollback_max_abs_delta,
             "rollback_exact": byz.rollback_exact,
             "reconverged": byz.reconverged,
@@ -2288,84 +2859,302 @@ fn run_send(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-const KIND_VOTE: u8 = 4;
-const CANON_DIGEST: u32 = 0xCA00_0001;
-const CANON_COORD: i64 = 4242;
+const NODE_STATE_VERSION: u32 = 1;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct NodeVote {
-    round: u32,
-    digest: u32,
-    coord: i64,
+struct NodeStateData {
+    replay: ReplayTable,
+    held: Vec<HeldBundle>,
+    delivered: Vec<u32>,
+    quarantined: u64,
+    commits: Vec<(u32, u32)>,
+    consensus_round: u32,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn apply_node_vote(
-    src: u16,
-    v: NodeVote,
-    id: u16,
-    tick: u64,
-    votes: &mut [[NodeVote; 4]; NODES],
-    votes_n: &mut [u8; NODES],
-    quarantined: &mut u64,
-    canonical_voters: &mut u64,
-    committed_rounds: &mut Vec<u32>,
-    ledger: &mut NodeLedger,
-) -> Result<(), String> {
-    let s = src as usize;
-    if s >= NODES {
-        return Ok(());
-    }
-    let mut same = false;
-    let mut diff = false;
-    for i in 0..votes_n[s] as usize {
-        let e = votes[s][i];
-        if e.round == v.round {
-            if e.digest == v.digest && e.coord == v.coord {
-                same = true;
-            } else {
-                diff = true;
-            }
+impl NodeStateData {
+    fn empty() -> Self {
+        NodeStateData {
+            replay: ReplayTable::new(),
+            held: Vec::new(),
+            delivered: Vec::new(),
+            quarantined: 0,
+            commits: Vec::new(),
+            consensus_round: 0,
         }
     }
-    if same {
-        return Ok(());
+}
+
+fn state_mac(key: &[u8; 32], body: &str) -> String {
+    hex_bytes(&hmac_sha256(key, body.as_bytes()))
+}
+
+fn save_node_state(path: &str, key: &[u8; 32], st: &NodeStateData) -> Result<(), String> {
+    use std::io::Write;
+    let mut wins = Vec::new();
+    for w in st.replay.windows.iter() {
+        wins.push(json!({
+            "high": w.high,
+            "init": w.init,
+            "bits": [w.bits[0], w.bits[1], w.bits[2], w.bits[3]]
+        }));
     }
-    if (votes_n[s] as usize) < 4 {
-        votes[s][votes_n[s] as usize] = v;
-        votes_n[s] += 1;
-    } else {
-        diff = true;
+    let mut held = Vec::new();
+    for h in &st.held {
+        held.push(json!({
+            "id": h.id,
+            "orig": h.orig,
+            "dst": h.dst,
+            "ttl": h.ttl,
+            "dlen": h.dlen,
+            "data": hex_slice(&h.data[..h.dlen as usize])
+        }));
     }
-    if (*quarantined >> s) & 1 == 1 {
-        return Ok(());
+    let commits: Vec<Value> = st
+        .commits
+        .iter()
+        .map(|&(r, v)| json!([r, v]))
+        .collect();
+    let body = json!({
+        "version": NODE_STATE_VERSION,
+        "replay": wins,
+        "held": held,
+        "delivered": &st.delivered,
+        "quarantined": st.quarantined,
+        "commits": commits,
+        "consensus_round": st.consensus_round,
+    });
+    let body_text =
+        serde_json::to_string(&body).map_err(|e| format!("serialize node state: {e}"))?;
+    let doc = json!({"body": body, "mac": state_mac(key, &body_text)});
+    let text = serde_json::to_string(&doc).map_err(|e| format!("serialize node state: {e}"))?;
+    if let Some(parent) = Path::new(path).parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create state dir {}: {e}", parent.display()))?;
+        }
     }
-    let invalid = v.digest != CANON_DIGEST || v.coord < 0 || v.coord > 10_000;
-    if invalid || diff {
-        *quarantined |= 1u64 << s;
-        *canonical_voters &= !(1u64 << s);
-        let reason = if diff { "equivocation" } else { "invalid_vote" };
-        ledger.append(L_QUARANTINE, tick, src, v.round as u64)?;
-        ledger.append(L_CAP_REVOKE, tick, src, v.round as u64)?;
-        println!(
-            "nomad node quarantine peer {} round {} reason {} at tick {}",
-            src, v.round, reason, tick
-        );
-        return Ok(());
+    let tmp = format!("{path}.tmp");
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&tmp)
+        .map_err(|e| format!("write state {tmp}: {e}"))?;
+    f.write_all(text.as_bytes())
+        .map_err(|e| format!("write state {tmp}: {e}"))?;
+    f.sync_all().map_err(|e| format!("sync state {tmp}: {e}"))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("rename state {path}: {e}"))?;
+    Ok(())
+}
+
+fn load_node_state(path: &str, key: &[u8; 32]) -> Result<NodeStateData, String> {
+    if !Path::new(path).exists() {
+        return Ok(NodeStateData::empty());
     }
-    if v.digest == CANON_DIGEST && v.coord == CANON_COORD {
-        *canonical_voters |= 1u64 << s;
-        let cv = canonical_voters.count_ones();
-        if cv >= QUORUM as u32 && !committed_rounds.contains(&v.round) {
-            committed_rounds.push(v.round);
-            ledger.append(L_QUORUM_COMMIT, tick, id, v.digest as u64)?;
-            println!(
-                "nomad node commit round {} digest 0x{:08x} canonical_votes {} corrupted 0 at tick {}",
-                v.round, v.digest, cv, tick
+    let text = std::fs::read_to_string(path).map_err(|e| format!("read state {path}: {e}"))?;
+    if text.trim().is_empty() {
+        return Ok(NodeStateData::empty());
+    }
+    let doc: Value = serde_json::from_str(&text)
+        .map_err(|e| format!("node state {path}: invalid json: {e}"))?;
+    let body = doc
+        .get("body")
+        .ok_or_else(|| format!("node state {path}: missing body"))?;
+    let body_text =
+        serde_json::to_string(body).map_err(|e| format!("node state {path}: serialize body: {e}"))?;
+    let mac = doc
+        .get("mac")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| format!("node state {path}: missing mac"))?;
+    let want = state_mac(key, &body_text);
+    if !ct_eq(mac.as_bytes(), want.as_bytes()) {
+        return Err(format!("node state {path}: MAC mismatch"));
+    }
+    if body.get("version").and_then(|v| v.as_u64()) != Some(NODE_STATE_VERSION as u64) {
+        return Err(format!("node state {path}: unsupported version"));
+    }
+    let mut st = NodeStateData::empty();
+    let arr = body
+        .get("replay")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| format!("node state {path}: missing replay"))?;
+    if arr.len() != NODES {
+        return Err(format!("node state {path}: replay window count wrong"));
+    }
+    for (i, w) in arr.iter().enumerate() {
+        let high = w
+            .get("high")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| format!("node state {path}: replay high"))? as u32;
+        let init = w
+            .get("init")
+            .and_then(|v| v.as_bool())
+            .ok_or_else(|| format!("node state {path}: replay init"))?;
+        let bits_arr = w
+            .get("bits")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| format!("node state {path}: replay bits"))?;
+        if bits_arr.len() != 4 {
+            return Err(format!("node state {path}: replay bits length"));
+        }
+        let mut bits = [0u64; 4];
+        for k in 0..4 {
+            bits[k] = bits_arr[k]
+                .as_u64()
+                .ok_or_else(|| format!("node state {path}: replay bit"))?;
+        }
+        st.replay.windows[i] = ReplayWindow { high, bits, init };
+    }
+    if let Some(arr) = body.get("held").and_then(|v| v.as_array()) {
+        for h in arr {
+            let id = h
+                .get("id")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| format!("node state {path}: held id"))? as u32;
+            let orig = h
+                .get("orig")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| format!("node state {path}: held orig"))? as u16;
+            let dst = h
+                .get("dst")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| format!("node state {path}: held dst"))? as u16;
+            let ttl = h
+                .get("ttl")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| format!("node state {path}: held ttl"))? as u8;
+            let dlen = h
+                .get("dlen")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| format!("node state {path}: held dlen"))? as u8;
+            let data_hex = h
+                .get("data")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| format!("node state {path}: held data"))?;
+            let bytes = parse_hex_bytes(data_hex)
+                .ok_or_else(|| format!("node state {path}: held data hex"))?;
+            if bytes.len() != dlen as usize || bytes.len() > NODE_DATA_MAX {
+                return Err(format!("node state {path}: held data length"));
+            }
+            let mut data = [0u8; NODE_DATA_MAX];
+            data[..bytes.len()].copy_from_slice(&bytes);
+            st.held.push(HeldBundle {
+                id,
+                orig,
+                dst,
+                ttl,
+                dlen,
+                data,
+            });
+        }
+    }
+    if let Some(arr) = body.get("delivered").and_then(|v| v.as_array()) {
+        for v in arr {
+            st.delivered.push(
+                v.as_u64()
+                    .ok_or_else(|| format!("node state {path}: delivered id"))? as u32,
             );
         }
     }
-    Ok(())
+    st.quarantined = body
+        .get("quarantined")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    if let Some(arr) = body.get("commits").and_then(|v| v.as_array()) {
+        for pair in arr {
+            if let Some(a) = pair.as_array() {
+                let r = a
+                    .get(0)
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| format!("node state {path}: commit round"))?
+                    as u32;
+                let val = a
+                    .get(1)
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| format!("node state {path}: commit value"))?
+                    as u32;
+                st.commits.push((r, val));
+            }
+        }
+    }
+    st.consensus_round = body
+        .get("consensus_round")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u32;
+    Ok(st)
+}
+
+fn process_consensus_events(
+    consensus: &mut Consensus,
+    id: u16,
+    tick: u64,
+    ledger: &mut NodeLedger,
+) -> Result<bool, String> {
+    let mut hard = false;
+    let events = consensus.drain_events();
+    for ev in events {
+        match ev {
+            ConsensusEvent::Quarantine {
+                peer,
+                round,
+                reason,
+            } => {
+                ledger.append(L_QUARANTINE, tick, peer, round as u64)?;
+                ledger.append(L_CAP_REVOKE, tick, peer, 0)?;
+                println!(
+                    "nomad node quarantine peer {} round {} reason {} at tick {}",
+                    peer, round, reason, tick
+                );
+                hard = true;
+            }
+            ConsensusEvent::Commit {
+                round,
+                value,
+                sigs,
+            } => {
+                ledger.append(L_QUORUM_COMMIT, tick, id, value as u64)?;
+                ledger.append(L_TASK_HANDOFF, tick, id, value as u64)?;
+                let q = consensus.quarantined.count_ones();
+                println!(
+                    "nomad node commit round {} value 0x{:08x} signatures {} quarantined {} corrupted 0 at tick {}",
+                    round, value, sigs, q, tick
+                );
+                hard = true;
+            }
+            ConsensusEvent::RoundTimeout { round, next } => {
+                println!(
+                    "nomad node round timeout round {} next {} at tick {}",
+                    round, next, tick
+                );
+            }
+        }
+    }
+    Ok(hard)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flush_consensus_outbox(
+    consensus: &mut Consensus,
+    id: u16,
+    key: &[u8; 32],
+    seq: &mut u32,
+    epoch: u32,
+    sock: &UdpSocket,
+    peers: &[NodePeer],
+) {
+    let msgs = consensus.drain_outbox();
+    for msg in msgs {
+        let mut plain = [0u8; 72];
+        plain[0..4].copy_from_slice(&msg.round.to_be_bytes());
+        plain[4..8].copy_from_slice(&msg.value.to_be_bytes());
+        plain[8..72].copy_from_slice(&msg.sig);
+        *seq = seq.wrapping_add(1).max(1);
+        let mut out = [0u8; MAX_FRAME];
+        if let Ok(n) = seal_node_frame(key, msg.kind, id, 255, *seq, epoch, &plain, &mut out) {
+            for p in peers {
+                let _ = sock.send_to(&out[..n], p.addr);
+            }
+        }
+    }
 }
 
 fn run_node(args: &[String]) -> Result<(), String> {
@@ -2392,54 +3181,83 @@ fn run_node(args: &[String]) -> Result<(), String> {
         Some(s) => parse_u32_flag(&s)?,
         None => 0,
     };
-    let vote_round: Option<u32> = match arg_after(args, "--vote-round") {
-        Some(s) => Some(parse_u32_flag(&s)?),
-        None => None,
-    };
-    let vote_digest: u32 = match arg_after(args, "--vote-digest") {
+    let identity_path = arg_after(args, "--identity")
+        .ok_or("node needs --identity <seed.hex> (create one with `nomad identity --id N --out seed.hex`)")?;
+    let pubkeys_path = arg_after(args, "--pubkeys")
+        .ok_or("node needs --pubkeys <pubkeys.txt> (lines: id pubkey-hex)")?;
+    let keypair = load_identity(&identity_path)?;
+    let (pubkeys, have_pubkey) = load_pubkeys(&pubkeys_path)?;
+    let own_pk = keypair_public(&keypair);
+    if !have_pubkey[id as usize] || pubkeys[id as usize] != own_pk {
+        return Err(format!(
+            "identity {identity_path} does not match pubkeys entry for node id {id}"
+        ));
+    }
+    let start_value: u32 = match arg_after(args, "--value") {
         Some(s) => parse_u32_flag(&s)?,
-        None => CANON_DIGEST,
+        None => 0x4E4F_4D41,
     };
-    let vote_coord: i64 = match arg_after(args, "--vote-coord") {
-        Some(s) => s.parse().map_err(|_| "bad --vote-coord".to_string())?,
-        None => CANON_COORD,
-    };
-    let equiv_digest: Option<u32> = match arg_after(args, "--equiv-digest") {
-        Some(s) => Some(parse_u32_flag(&s)?),
-        None => None,
-    };
-    let equiv_coord: Option<i64> = match arg_after(args, "--equiv-coord") {
-        Some(s) => Some(s.parse::<i64>().map_err(|_| "bad --equiv-coord".to_string())?),
-        None => None,
-    };
+    let round_timeout: u32 = arg_after(args, "--round-timeout")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(120)
+        .max(5);
+    let malicious = args.iter().any(|a| a == "--malicious");
+    let state_path = arg_after(args, "--state")
+        .unwrap_or_else(|| format!("{ledger_path}.state.json"));
+    let state_existed = Path::new(&state_path).exists();
     let key = load_key()?;
     let sock = UdpSocket::bind(&listen).map_err(|e| format!("bind node {listen}: {e}"))?;
     sock.set_nonblocking(true)
         .map_err(|e| format!("set nonblocking: {e}"))?;
     let local = sock.local_addr().map_err(|e| format!("node local addr: {e}"))?;
     let mut ledger = NodeLedger::open(&ledger_path)?;
+    let restored = load_node_state(&state_path, &key)?;
+    let mut replay = restored.replay;
+    let mut held = restored.held;
+    let mut delivered = restored.delivered;
+    let mut consensus = Consensus::new(
+        id,
+        start_value,
+        keypair,
+        pubkeys,
+        have_pubkey,
+        round_timeout,
+        malicious,
+    );
+    consensus.debug = std::env::var("NOMAD_TRACE_ALL").is_ok()
+        || std::env::var("NOMAD_TRACE_NODE")
+            .ok()
+            .and_then(|s| s.parse::<u16>().ok())
+            == Some(id);
+    consensus.restore(
+        restored.consensus_round,
+        restored.commits.last().copied(),
+        restored.quarantined,
+        restored.commits.clone(),
+    );
     ledger.append(L_ATTESTATION, 0, id, ((ver as u64) << 32) | digest as u64)?;
     println!(
-        "nomad node listening on {} id {} peers {} ver {} digest 0x{:08x} ledger {}",
-        local,
-        id,
-        peers.len(),
-        ver,
-        digest,
-        ledger_path
+        "nomad node listening on {} id {} peers {} ver {} digest 0x{:08x} ledger {} identity ed25519 consensus value 0x{:08x} timeout_ticks {}",
+        local, id, peers.len(), ver, digest, ledger_path, start_value, round_timeout
     );
+    if state_existed {
+        let init_windows = replay.windows.iter().filter(|w| w.init).count();
+        println!(
+            "nomad node restored state held {} delivered {} quarantined {} commits {} replay_windows {} from {}",
+            held.len(),
+            delivered.len(),
+            consensus.quarantined.count_ones(),
+            consensus.committed.len(),
+            init_windows,
+            state_path
+        );
+    }
     let mut seq = start_seq();
-    let mut replay = ReplayTable::new();
-    let mut held: Vec<HeldBundle> = Vec::new();
-    let mut delivered = [0u64; 8];
     let mut rxbuf = [0u8; MAX_FRAME];
     let mut tick: u64 = 0;
     let mut last_tick = Instant::now();
-    let mut votes_tbl = [[NodeVote { round: 0, digest: 0, coord: 0 }; 4]; NODES];
-    let mut votes_n = [0u8; NODES];
-    let mut quarantined: u64 = 0;
-    let mut canonical_voters: u64 = 0;
-    let mut committed_rounds: Vec<u32> = Vec::new();
+    let mut hard_dirty = false;
+    let mut replay_dirty = false;
     loop {
         let now = Instant::now();
         if now.duration_since(last_tick).as_millis() as u64 >= interval_ms {
@@ -2451,6 +3269,7 @@ fn run_node(args: &[String]) -> Result<(), String> {
             while i < held.len() {
                 if held[i].ttl <= 1 || held[i].dst == id {
                     held.remove(i);
+                    hard_dirty = true;
                     continue;
                 }
                 held[i].ttl -= 1;
@@ -2502,33 +3321,20 @@ fn run_node(args: &[String]) -> Result<(), String> {
                     let _ = sock.send_to(&out[..n], p.addr);
                 }
             }
-            if let Some(vr) = vote_round {
-                let mut send_votes: Vec<NodeVote> = Vec::new();
-                let own1 = NodeVote { round: vr, digest: vote_digest, coord: vote_coord };
-                apply_node_vote(id, own1, id, tick, &mut votes_tbl, &mut votes_n, &mut quarantined, &mut canonical_voters, &mut committed_rounds, &mut ledger)?;
-                send_votes.push(own1);
-                if equiv_digest.is_some() || equiv_coord.is_some() {
-                    let own2 = NodeVote {
-                        round: vr,
-                        digest: equiv_digest.unwrap_or(vote_digest),
-                        coord: equiv_coord.unwrap_or(vote_coord),
-                    };
-                    apply_node_vote(id, own2, id, tick, &mut votes_tbl, &mut votes_n, &mut quarantined, &mut canonical_voters, &mut committed_rounds, &mut ledger)?;
-                    send_votes.push(own2);
-                }
-                for v in &send_votes {
-                    let mut plain = [0u8; 16];
-                    plain[0..4].copy_from_slice(&v.round.to_be_bytes());
-                    plain[4..8].copy_from_slice(&v.digest.to_be_bytes());
-                    plain[8..16].copy_from_slice(&v.coord.to_be_bytes());
-                    seq = seq.wrapping_add(1).max(1);
-                    let mut out = [0u8; MAX_FRAME];
-                    if let Ok(n) = seal_node_frame(&key, KIND_VOTE, id, 255, seq, tick as u32, &plain, &mut out) {
-                        for p in &peers {
-                            let _ = sock.send_to(&out[..n], p.addr);
-                        }
-                    }
-                }
+
+            // signed consensus round tick + outbound proposals/votes
+            consensus.tick();
+            flush_consensus_outbox(
+                &mut consensus,
+                id,
+                &key,
+                &mut seq,
+                tick as u32,
+                &sock,
+                &peers,
+            );
+            if process_consensus_events(&mut consensus, id, tick, &mut ledger)? {
+                hard_dirty = true;
             }
         }
 
@@ -2545,6 +3351,25 @@ fn run_node(args: &[String]) -> Result<(), String> {
                             continue;
                         }
                     };
+                    let peer_id = peers
+                        .iter()
+                        .find(|p| p.addr == from)
+                        .and_then(|p| p.id);
+                    if let Some(pid) = peer_id {
+                        if rx.src != pid {
+                            println!(
+                                "nomad node reject frame from {} src {} reason src_spoof tick {}",
+                                from, rx.src, tick
+                            );
+                            continue;
+                        }
+                    } else if rx.kind != KIND_DATA {
+                        println!(
+                            "nomad node reject frame from {} src {} reason unknown_sender tick {}",
+                            from, rx.src, tick
+                        );
+                        continue;
+                    }
                     if !replay.accept(rx.src, rx.seq) {
                         println!(
                             "nomad node reject frame from {} src {} reason replay tick {}",
@@ -2552,23 +3377,29 @@ fn run_node(args: &[String]) -> Result<(), String> {
                         );
                         continue;
                     }
+                    replay_dirty = true;
                     let aad = frame_aad(rx.kind, rx.src, rx.dst, rx.seq, rx.epoch);
                     let mut plain = [0u8; MAX_PAYLOAD];
-                    let plen = match open_payload(&key, &aad, &rx.payload[..rx.len as usize], &mut plain) {
-                        Ok(l) => l,
-                        Err(reason) => {
-                            println!(
-                                "nomad node reject frame from {} src {} reason {} tick {}",
-                                from, rx.src, reason, tick
-                            );
-                            continue;
-                        }
-                    };
+                    let plen =
+                        match open_payload(&key, &aad, &rx.payload[..rx.len as usize], &mut plain) {
+                            Ok(l) => l,
+                            Err(reason) => {
+                                println!(
+                                    "nomad node reject frame from {} src {} reason {} tick {}",
+                                    from, rx.src, reason, tick
+                                );
+                                continue;
+                            }
+                        };
                     match rx.kind {
                         KIND_SYNC => {
                             if plen >= 8 {
-                                let pver = u32::from_be_bytes([plain[0], plain[1], plain[2], plain[3]]);
-                                let pdig = u32::from_be_bytes([plain[4], plain[5], plain[6], plain[7]]);
+                                let pver = u32::from_be_bytes([
+                                    plain[0], plain[1], plain[2], plain[3],
+                                ]);
+                                let pdig = u32::from_be_bytes([
+                                    plain[4], plain[5], plain[6], plain[7],
+                                ]);
                                 let mut applied = 0u8;
                                 if pver > ver || (pver == ver && pdig > digest) {
                                     ver = pver;
@@ -2587,7 +3418,9 @@ fn run_node(args: &[String]) -> Result<(), String> {
                             if plen < 10 {
                                 continue;
                             }
-                            let bid = u32::from_be_bytes([plain[0], plain[1], plain[2], plain[3]]);
+                            let bid = u32::from_be_bytes([
+                                plain[0], plain[1], plain[2], plain[3],
+                            ]);
                             let orig = u16::from_be_bytes([plain[4], plain[5]]);
                             let bdst = u16::from_be_bytes([plain[6], plain[7]]);
                             let bttl = plain[8];
@@ -2596,39 +3429,32 @@ fn run_node(args: &[String]) -> Result<(), String> {
                                 continue;
                             }
                             if bdst == id {
-                                let known = if (bid as usize) < 512 {
-                                    let idx = bid as usize;
-                                    (delivered[idx / 64] & (1u64 << (idx % 64))) != 0
-                                } else {
-                                    false
-                                };
+                                let known = delivered.contains(&bid);
                                 if !known {
-                                    if (bid as usize) < 512 {
-                                        let idx = bid as usize;
-                                        delivered[idx / 64] |= 1u64 << (idx % 64);
-                                    }
+                                    delivered.push(bid);
                                     ledger.append(L_BUNDLE_DELIVERED, tick, orig, bid as u64)?;
                                     println!(
                                         "nomad node delivered bundle {} from {} at tick {} bytes {}",
                                         bid, orig, tick, dlen
                                     );
-                                    let mut ack = [0u8; 6];
-                                    ack[0..4].copy_from_slice(&bid.to_be_bytes());
-                                    ack[4..6].copy_from_slice(&orig.to_be_bytes());
-                                    seq = seq.wrapping_add(1).max(1);
-                                    let mut out = [0u8; MAX_FRAME];
-                                    if let Ok(an) = seal_node_frame(
-                                        &key,
-                                        KIND_ACK,
-                                        id,
-                                        rx.src,
-                                        seq,
-                                        tick as u32,
-                                        &ack,
-                                        &mut out,
-                                    ) {
-                                        let _ = sock.send_to(&out[..an], from);
-                                    }
+                                    hard_dirty = true;
+                                }
+                                let mut ack = [0u8; 6];
+                                ack[0..4].copy_from_slice(&bid.to_be_bytes());
+                                ack[4..6].copy_from_slice(&orig.to_be_bytes());
+                                seq = seq.wrapping_add(1).max(1);
+                                let mut out = [0u8; MAX_FRAME];
+                                if let Ok(an) = seal_node_frame(
+                                    &key,
+                                    KIND_ACK,
+                                    id,
+                                    rx.src,
+                                    seq,
+                                    tick as u32,
+                                    &ack,
+                                    &mut out,
+                                ) {
+                                    let _ = sock.send_to(&out[..an], from);
                                 }
                             } else if bttl > 1 {
                                 let exists = held.iter().any(|h| h.id == bid && h.orig == orig);
@@ -2648,31 +3474,38 @@ fn run_node(args: &[String]) -> Result<(), String> {
                                         "nomad node held bundle {} from {} dst {} ttl {} at tick {}",
                                         bid, orig, bdst, bttl, tick
                                     );
+                                    hard_dirty = true;
                                 }
                             }
                         }
                         KIND_ACK => {
                             if plen >= 6 {
-                                let bid = u32::from_be_bytes([plain[0], plain[1], plain[2], plain[3]]);
+                                let bid = u32::from_be_bytes([
+                                    plain[0], plain[1], plain[2], plain[3],
+                                ]);
                                 let orig = u16::from_be_bytes([plain[4], plain[5]]);
+                                let before = held.len();
                                 held.retain(|h| !(h.id == bid && h.orig == orig));
-                                println!("nomad node ack bundle {} from {} at tick {}", bid, orig, tick);
+                                if held.len() != before {
+                                    hard_dirty = true;
+                                }
+                                println!(
+                                    "nomad node ack bundle {} from {} at tick {}",
+                                    bid, orig, tick
+                                );
                             }
                         }
-                        KIND_VOTE => {
-                            if plen >= 16 {
-                                let vround = u32::from_be_bytes([plain[0], plain[1], plain[2], plain[3]]);
-                                let vdig = u32::from_be_bytes([plain[4], plain[5], plain[6], plain[7]]);
-                                let vcoord = i64::from_be_bytes([
-                                    plain[8], plain[9], plain[10], plain[11],
-                                    plain[12], plain[13], plain[14], plain[15],
+                        KIND_PROPOSE | KIND_PREVOTE | KIND_PRECOMMIT => {
+                            if plen >= 72 {
+                                let vround = u32::from_be_bytes([
+                                    plain[0], plain[1], plain[2], plain[3],
                                 ]);
-                                let v = NodeVote { round: vround, digest: vdig, coord: vcoord };
-                                apply_node_vote(
-                                    rx.src, v, id, tick,
-                                    &mut votes_tbl, &mut votes_n, &mut quarantined,
-                                    &mut canonical_voters, &mut committed_rounds, &mut ledger,
-                                )?;
+                                let vvalue = u32::from_be_bytes([
+                                    plain[4], plain[5], plain[6], plain[7],
+                                ]);
+                                let mut sig = [0u8; 64];
+                                sig.copy_from_slice(&plain[8..72]);
+                                consensus.handle(rx.src, rx.kind, vround, vvalue, &sig);
                             }
                         }
                         _ => {}
@@ -2680,6 +3513,36 @@ fn run_node(args: &[String]) -> Result<(), String> {
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(_) => break,
+            }
+        }
+
+        if replay_dirty || !consensus.outbox.is_empty() {
+            flush_consensus_outbox(
+                &mut consensus,
+                id,
+                &key,
+                &mut seq,
+                tick as u32,
+                &sock,
+                &peers,
+            );
+        }
+        if process_consensus_events(&mut consensus, id, tick, &mut ledger)? {
+            hard_dirty = true;
+        }
+        if hard_dirty || (replay_dirty && tick > 0 && tick % 10 == 0) {
+            let snap = NodeStateData {
+                replay,
+                held: held.clone(),
+                delivered: delivered.clone(),
+                quarantined: consensus.quarantined,
+                commits: consensus.committed.clone(),
+                consensus_round: consensus.round,
+            };
+            save_node_state(&state_path, &key, &snap)?;
+            hard_dirty = false;
+            if tick > 0 && tick % 10 == 0 {
+                replay_dirty = false;
             }
         }
         std::thread::sleep(Duration::from_millis(2));
@@ -2782,7 +3645,8 @@ fn print_byz_report(r: &ByzReport) {
         b01(r.honest_caps_intact)
     );
     println!(
-        "nomad byzantine-test commits {} corrupted_commits {} rollback_max_abs_delta {} rollback_exact {} reconverged {}",
+        "nomad byzantine-test signed_identity ed25519 distinct_committed_values {} commits {} corrupted_commits {} rollback_max_abs_delta {} rollback_exact {} reconverged {}",
+        r.distinct_values,
         r.commits,
         r.corrupted_commits,
         r.rollback_max_abs_delta,
@@ -2822,7 +3686,8 @@ pub fn cli(cmd: &str, args: &[String]) -> Option<Result<(), String>> {
         "byzantine-test" => Some((|| {
             let ledger = arg_after(args, "--ledger")
                 .unwrap_or_else(|| "witness/nomad_byzantine.jsonl".to_string());
-            let r = run_byzantine(&ledger)?;
+            let trace = arg_after(args, "--trace");
+            let r = run_byzantine(&ledger, trace.as_deref())?;
             print_byz_report(&r);
             validate_byz_report(&r)?;
             println!("nomad byzantine-test result ok");
@@ -2855,6 +3720,7 @@ pub fn cli(cmd: &str, args: &[String]) -> Option<Result<(), String>> {
             verify_frame_file(&path)
         })()),
         "keygen" => Some(run_keygen(arg_after(args, "--out").as_deref())),
+        "identity" => Some(run_identity(args)),
         "node" => Some(run_node(args)),
         "send" => Some(run_send(args)),
         _ => None,

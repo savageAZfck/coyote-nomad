@@ -139,9 +139,10 @@ grep -q '"kind":"partition_heal"' "$TMP/partition.jsonl" || fail "partition ledg
 grep -q '"kind":"task_handoff"' "$TMP/partition.jsonl" || fail "partition ledger missing task_handoff"
 
 echo "== 4. Byzantine quorum: 10 of 32 malicious quarantined, 0 corrupted commits =="
-"$COYOTE" byzantine-test --ledger "$TMP/byz.jsonl" > "$TMP/byz.log" 2>&1 || { cat "$TMP/byz.log" >&2; fail "byzantine-test"; }
+"$COYOTE" byzantine-test --ledger "$TMP/byz.jsonl" --trace "$TMP/consensus_trace.jsonl" > "$TMP/byz.log" 2>&1 || { cat "$TMP/byz.log" >&2; fail "byzantine-test"; }
 cat "$TMP/byz.log"
 assert_has "$TMP/byz.log" "nodes 32 malicious 10 honest 22 quorum 22 f_lt_n_over_3 1"
+assert_has "$TMP/byz.log" "signed_identity ed25519 distinct_committed_values 5 commits 5 corrupted_commits 0"
 assert_has "$TMP/byz.log" "canonical_votes 22 quarantined 10 quarantined_ids_match 1 revoked_caps 10 malicious_caps_zero 1 honest_caps_intact 1"
 assert_has "$TMP/byz.log" "commits 5 corrupted_commits 0 rollback_max_abs_delta 0 rollback_exact 1 reconverged 1"
 assert_has "$TMP/byz.log" "ledger_ok 1"
@@ -167,6 +168,12 @@ expect_fail "witness protocol violation (bad order)" "$COYOTE" conform src/conse
 assert_has "$TMP/sessions.log" "well-formed, projectable"
 expect_fail "session-type violation (unprojectable choice)" "$COYOTE" sessions specs/nomad_bad.mps
 expect_fail "fleet trace off session type" "$COYOTE" sessions specs/nomad.mps --trace specs/nomad_bad_trace.jsonl
+# the runtime consensus run emits the trace checked by the formal session type
+"$COYOTE" sessions specs/nomad_consensus.mps --trace "$TMP/consensus_trace.jsonl" > "$TMP/sessions_runtime.log" 2>&1 || { cat "$TMP/sessions_runtime.log" >&2; fail "runtime consensus session-type check"; }
+assert_has "$TMP/sessions_runtime.log" "trace 8 messages"
+assert_has "$TMP/sessions_runtime.log" "pass — well-formed, projectable"
+perl -e 'open my $f,"<",$ARGV[0] or die $!; my @l=<$f>; print @l[0,1,4,5,2,3,6,7];' "$TMP/consensus_trace.jsonl" > "$TMP/consensus_trace_bad.jsonl"
+expect_fail "runtime consensus trace off protocol (precommit before prevote)" "$COYOTE" sessions specs/nomad_consensus.mps --trace "$TMP/consensus_trace_bad.jsonl"
 "$COYOTE" run src/mesh_os.cy --cpu -o "$TMP/build_mesh_os" > "$TMP/mesh_os.log" 2>&1 || { cat "$TMP/mesh_os.log" >&2; fail "run mesh_os.cy"; }
 assert_has "$TMP/mesh_os.log" "mesh_os nodes 32 partition_ticks 6 heal_tick 10"
 assert_has "$TMP/mesh_os.log" "mesh_os delivered 32 converged 1"
@@ -306,7 +313,7 @@ assert_has "$TMP/certify.log" "result ok"
 grep -q '"ok": true' "$ROOT/witness/nomad_certificate.json" || fail "certificate ok not true"
 [ -s "$ROOT/witness/nomad_certificate.json" ] || fail "certificate missing"
 
-echo "== 10. deployable multi-process UDP nodes: key file, encrypted frames, persistent ledger, store-and-forward =="
+echo "== 10. deployable multi-process UDP nodes: keys, per-node identities, encrypted frames, persistent relay state, store-and-forward =="
 "$COYOTE" keygen --out "$TMP/node_key.hex" > "$TMP/keygen.log" 2>&1 || { cat "$TMP/keygen.log" >&2; fail "keygen"; }
 assert_has "$TMP/keygen.log" "mode 0600 result ok"
 [ "$(stat -f '%Lp' "$TMP/node_key.hex")" = "600" ] || fail "key file mode is not 0600"
@@ -315,11 +322,27 @@ assert_has "$TMP/keygen.log" "mode 0600 result ok"
 [ "$(tr -d '\n' < "$TMP/keygen_stdout.log" | wc -c | tr -d ' ')" -eq 64 ] || fail "keygen stdout is not one 64-char hex key"
 expect_fail "missing mesh key (fail closed, no built-in default)" env -u NOMAD_MESH_KEY -u NOMAD_MESH_KEY_FILE "$COYOTE" transport-test
 
+# per-node Ed25519 identities: one seed per node, shared public-key table
+mkdir -p "$TMP/ids"
+: > "$TMP/ids/pubkeys.txt"
+for i in $(seq 0 31); do
+    "$COYOTE" identity --id "$i" --out "$TMP/ids/node$i.hex" > "$TMP/ids/gen$i.log" 2>&1 || { cat "$TMP/ids/gen$i.log" >&2; fail "identity $i"; }
+    PUB="$(perl -ne 'print $1 if /pubkey ([0-9a-f]{64})/' "$TMP/ids/gen$i.log")"
+    [ -n "$PUB" ] || fail "identity $i missing pubkey"
+    [ "$(stat -f '%Lp' "$TMP/ids/node$i.hex")" = "600" ] || fail "identity $i mode is not 0600"
+    echo "$i $PUB" >> "$TMP/ids/pubkeys.txt"
+done
+expect_fail "node without per-node identity fails closed" "$COYOTE" node --id 0 --listen 127.0.0.1:19899 --peers 1@127.0.0.1:19898 --ledger "$TMP/no_identity.jsonl"
+expect_fail "node with an identity for another node id" "$COYOTE" node --id 0 --listen 127.0.0.1:19899 --peers 1@127.0.0.1:19898 --ledger "$TMP/wrong_identity.jsonl" --identity "$TMP/ids/node1.hex" --pubkeys "$TMP/ids/pubkeys.txt"
+echo "  ✓ 32 Ed25519 identities generated (mode 0600); missing or mismatched node identity fails closed"
+
 unset NOMAD_MESH_KEY
 export NOMAD_MESH_KEY_FILE="$TMP/node_key.hex"
 NODE0_LOG="$TMP/node0.log"
 NODE1_LOG="$TMP/node1.log"
-"$COYOTE" node --id 0 --listen 127.0.0.1:19801 --peers 1@127.0.0.1:19802 --ledger "$TMP/node0.jsonl" --ver 2 --digest 0xa77e0002 --interval-ms 40 > "$NODE0_LOG" 2>&1 &
+NODE0_ARGS="--id 0 --listen 127.0.0.1:19801 --peers 1@127.0.0.1:19802 --ledger $TMP/node0.jsonl --ver 2 --digest 0xa77e0002 --interval-ms 40 --identity $TMP/ids/node0.hex --pubkeys $TMP/ids/pubkeys.txt"
+NODE1_ARGS="--id 1 --listen 127.0.0.1:19802 --peers 0@127.0.0.1:19801 --ledger $TMP/node1.jsonl --interval-ms 40 --identity $TMP/ids/node1.hex --pubkeys $TMP/ids/pubkeys.txt"
+"$COYOTE" node $NODE0_ARGS > "$NODE0_LOG" 2>&1 &
 NODE0_PID=$!
 for _ in $(seq 1 50); do grep -q "listening" "$NODE0_LOG" 2>/dev/null && break; sleep 0.1; done
 grep -q "nomad node listening on 127.0.0.1:19801 id 0" "$NODE0_LOG" || { cat "$NODE0_LOG" >&2; fail "node 0 did not bind"; }
@@ -339,7 +362,7 @@ sleep 0.2
 grep -q "delivered bundle 9" "$NODE1_LOG" 2>/dev/null && fail "bundle 9 delivered while destination node was down"
 
 # bring the destination up: state converges, held bundle is delivered and ACKed
-"$COYOTE" node --id 1 --listen 127.0.0.1:19802 --peers 0@127.0.0.1:19801 --ledger "$TMP/node1.jsonl" --interval-ms 40 > "$NODE1_LOG" 2>&1 &
+"$COYOTE" node $NODE1_ARGS > "$NODE1_LOG" 2>&1 &
 NODE1_PID=$!
 for _ in $(seq 1 120); do grep -q "delivered bundle 9 from 0" "$NODE1_LOG" 2>/dev/null && break; sleep 0.05; done
 grep -q "delivered bundle 9 from 0" "$NODE1_LOG" || { cat "$NODE1_LOG" >&2; fail "node 1 did not receive held bundle after it started"; }
@@ -352,31 +375,75 @@ assert_has "$TMP/verify_node1.log" "result ok"
 grep -q '"kind":"bundle_delivered"' "$TMP/node1.jsonl" || fail "node1 ledger missing bundle_delivered"
 echo "  ✓ bundle 9 held while node 1 was down, delivered and ACKed after node 1 started; state synced to ver 2"
 
-# restart persistence: stop node 1, restart it on the same ledger, deliver again
+# duplicate bundle must be ACKed but not delivered/logged twice
+"$COYOTE" send --id 0 --to 1 --via 127.0.0.1:19801 --bundle 9 --data "field-order-dup" --ttl 100 > "$TMP/send1dup.log" 2>&1 || fail "duplicate send bundle 9"
+sleep 0.3
+[ "$(grep -c 'delivered bundle 9 from 0' "$NODE1_LOG" || true)" -eq 1 ] || fail "duplicate bundle 9 was delivered more than once"
+[ "$(grep -c '"kind":"bundle_delivered"' "$TMP/node1.jsonl" || true)" -eq 1 ] || fail "duplicate bundle 9 wrote a second ledger entry"
+echo "  ✓ duplicate bundle 9 did not deliver or ledger twice"
+
+# restart persistence: stop node 1, restart it on the same ledger and state
 kill "$NODE1_PID" 2>/dev/null || true
 wait "$NODE1_PID" 2>/dev/null || true
 NODE1_PID=""
 BEFORE="$(wc -l < "$TMP/node1.jsonl" | tr -d ' ')"
-"$COYOTE" node --id 1 --listen 127.0.0.1:19802 --peers 0@127.0.0.1:19801 --ledger "$TMP/node1.jsonl" --interval-ms 40 > "$TMP/node1_restart.log" 2>&1 &
+NODE1_RESTART_LOG="$TMP/node1_restart.log"
+"$COYOTE" node $NODE1_ARGS > "$NODE1_RESTART_LOG" 2>&1 &
 NODE1_PID=$!
-for _ in $(seq 1 80); do grep -q "listening" "$TMP/node1_restart.log" 2>/dev/null && break; sleep 0.05; done
-grep -q "listening" "$TMP/node1_restart.log" || { cat "$TMP/node1_restart.log" >&2; fail "restarted node 1 did not bind"; }
+for _ in $(seq 1 80); do grep -q "listening" "$NODE1_RESTART_LOG" 2>/dev/null && break; sleep 0.05; done
+grep -q "listening" "$NODE1_RESTART_LOG" || { cat "$NODE1_RESTART_LOG" >&2; fail "restarted node 1 did not bind"; }
+grep -q "restored state held 0 delivered 1" "$NODE1_RESTART_LOG" || { cat "$NODE1_RESTART_LOG" >&2; fail "restarted node 1 did not restore delivered state"; }
 "$COYOTE" send --id 0 --to 1 --via 127.0.0.1:19801 --bundle 10 --data "after-restart" --ttl 100 > "$TMP/send2.log" 2>&1 || fail "send bundle 10"
-for _ in $(seq 1 120); do grep -q "delivered bundle 10 from 0" "$TMP/node1_restart.log" 2>/dev/null && break; sleep 0.05; done
-grep -q "delivered bundle 10 from 0" "$TMP/node1_restart.log" || { cat "$TMP/node1_restart.log" >&2; fail "restarted node 1 did not deliver bundle 10"; }
+for _ in $(seq 1 120); do grep -q "delivered bundle 10 from 0" "$NODE1_RESTART_LOG" 2>/dev/null && break; sleep 0.05; done
+grep -q "delivered bundle 10 from 0" "$NODE1_RESTART_LOG" || { cat "$NODE1_RESTART_LOG" >&2; fail "restarted node 1 did not deliver bundle 10"; }
 "$COYOTE" verify-chain --file "$TMP/node1.jsonl" > "$TMP/verify_node1_restart.log" 2>&1 || { cat "$TMP/verify_node1_restart.log" >&2; fail "node1 ledger invalid after restart"; }
 assert_has "$TMP/verify_node1_restart.log" "result ok"
 AFTER="$(wc -l < "$TMP/node1.jsonl" | tr -d ' ')"
 [ "$AFTER" -gt "$BEFORE" ] || fail "node ledger did not grow after restart ($BEFORE -> $AFTER)"
+# resend bundle 10: delivered dedup must survive the restart
+"$COYOTE" send --id 0 --to 1 --via 127.0.0.1:19801 --bundle 10 --data "after-restart-dup" --ttl 100 > "$TMP/send2dup.log" 2>&1 || fail "duplicate send bundle 10"
+sleep 0.3
+[ "$(grep -c 'delivered bundle 10 from 0' "$NODE1_RESTART_LOG" || true)" -eq 1 ] || fail "restarted node 1 delivered duplicate bundle 10 again"
+[ "$(grep -c '"kind":"bundle_delivered","tick":[0-9]*,"actor":0,"detail":10,' "$TMP/node1.jsonl" || true)" -eq 1 ] || fail "restarted node 1 wrote a duplicate bundle 10 ledger entry"
+echo "  ✓ node 1 restarted on the same ledger + state: chain valid, entries $BEFORE -> $AFTER, bundle 10 delivered once, duplicate suppressed"
+
+# held bundles must survive a relay restart (persistent store-and-forward)
+kill "$NODE1_PID" 2>/dev/null || true
+wait "$NODE1_PID" 2>/dev/null || true
+NODE1_PID=""
+"$COYOTE" send --id 0 --to 1 --via 127.0.0.1:19801 --bundle 11 --data "held-across-restart" --ttl 200 > "$TMP/send3.log" 2>&1 || fail "send bundle 11"
+for _ in $(seq 1 60); do grep -q "held bundle 11 from 0 dst 1" "$NODE0_LOG" 2>/dev/null && break; sleep 0.05; done
+grep -q "held bundle 11 from 0 dst 1" "$NODE0_LOG" || { cat "$NODE0_LOG" >&2; fail "node 0 did not hold bundle 11"; }
+sleep 0.2
+kill "$NODE0_PID" 2>/dev/null || true
+wait "$NODE0_PID" 2>/dev/null || true
+NODE0_PID=""
+[ -f "$TMP/node0.jsonl.state.json" ] || fail "node 0 state file missing"
+NODE0_RESTART_LOG="$TMP/node0_restart.log"
+"$COYOTE" node $NODE0_ARGS > "$NODE0_RESTART_LOG" 2>&1 &
+NODE0_PID=$!
+for _ in $(seq 1 80); do grep -q "listening" "$NODE0_RESTART_LOG" 2>/dev/null && break; sleep 0.05; done
+grep -q "nomad node restored state held 1" "$NODE0_RESTART_LOG" || { cat "$NODE0_RESTART_LOG" >&2; fail "restarted node 0 did not restore held bundle"; }
+NODE1_FINAL_LOG="$TMP/node1_final.log"
+"$COYOTE" node $NODE1_ARGS > "$NODE1_FINAL_LOG" 2>&1 &
+NODE1_PID=$!
+for _ in $(seq 1 160); do grep -q "delivered bundle 11 from 0" "$NODE1_FINAL_LOG" 2>/dev/null && break; sleep 0.05; done
+grep -q "delivered bundle 11 from 0" "$NODE1_FINAL_LOG" || { cat "$NODE1_FINAL_LOG" >&2; cat "$NODE0_RESTART_LOG" >&2; fail "bundle 11 held across node 0 restart was not delivered"; }
+for _ in $(seq 1 80); do grep -q "ack bundle 11 from 0" "$NODE0_RESTART_LOG" 2>/dev/null && break; sleep 0.05; done
+grep -q "ack bundle 11 from 0" "$NODE0_RESTART_LOG" || { cat "$NODE0_RESTART_LOG" >&2; fail "restarted node 0 did not receive ACK for bundle 11"; }
+"$COYOTE" verify-chain --file "$TMP/node1.jsonl" > "$TMP/verify_node1_final.log" 2>&1 || { cat "$TMP/verify_node1_final.log" >&2; fail "node1 ledger invalid after final restart"; }
+assert_has "$TMP/verify_node1_final.log" "result ok"
+"$COYOTE" verify-chain --file "$TMP/node0.jsonl" > "$TMP/verify_node0_final.log" 2>&1 || { cat "$TMP/verify_node0_final.log" >&2; fail "node0 ledger invalid after restart"; }
+assert_has "$TMP/verify_node0_final.log" "result ok"
+echo "  ✓ held bundle 11 survived node 0 restart and was delivered/ACKed; both ledgers verify"
 kill "$NODE0_PID" "$NODE1_PID" 2>/dev/null || true
 wait "$NODE0_PID" "$NODE1_PID" 2>/dev/null || true
 NODE0_PID=""; NODE1_PID=""
-echo "  ✓ node 1 restarted on the same ledger: chain valid, entries $BEFORE -> $AFTER, bundle 10 delivered"
 unset NOMAD_MESH_KEY_FILE
 export NOMAD_MESH_KEY='nomad-test-key-32-bytes-minimum!!'
 
 
-echo "== 11. live 32-node UDP Byzantine quorum: 10 malicious processes quarantined, 0 corrupted commits =="
+echo "== 11. live 32-node UDP signed consensus: 10 malicious processes, real Ed25519 votes, 0 corrupted commits =="
 unset NOMAD_MESH_KEY
 export NOMAD_MESH_KEY_FILE="$TMP/node_key.hex"
 : > "$TMP/byz_node_pids"
@@ -396,43 +463,62 @@ for i in $(seq 0 31); do
         fi
     done
     if [ $((i % 3)) -eq 2 ]; then
-        "$COYOTE" node --id "$i" --listen "127.0.0.1:$port" --peers "$peers" --ledger "$BYZ_LOG_DIR/node$i.jsonl" --interval-ms 40 --vote-round 0 --vote-digest 0xca000001 --vote-coord 1000 --equiv-digest 0xca000001 --equiv-coord 2000 > "$BYZ_LOG_DIR/node$i.log" 2>&1 &
+        "$COYOTE" node --id "$i" --listen "127.0.0.1:$port" --peers "$peers" --ledger "$BYZ_LOG_DIR/node$i.jsonl" --identity "$TMP/ids/node$i.hex" --pubkeys "$TMP/ids/pubkeys.txt" --interval-ms 20 --value 0x1234abcd --round-timeout 60 --malicious > "$BYZ_LOG_DIR/node$i.log" 2>&1 &
     else
-        "$COYOTE" node --id "$i" --listen "127.0.0.1:$port" --peers "$peers" --ledger "$BYZ_LOG_DIR/node$i.jsonl" --interval-ms 40 --vote-round 0 --vote-digest 0xca000001 --vote-coord 4242 > "$BYZ_LOG_DIR/node$i.log" 2>&1 &
+        "$COYOTE" node --id "$i" --listen "127.0.0.1:$port" --peers "$peers" --ledger "$BYZ_LOG_DIR/node$i.jsonl" --identity "$TMP/ids/node$i.hex" --pubkeys "$TMP/ids/pubkeys.txt" --interval-ms 20 --value 0x1234abcd --round-timeout 60 > "$BYZ_LOG_DIR/node$i.log" 2>&1 &
     fi
     echo $! >> "$TMP/byz_node_pids"
 done
-for _ in $(seq 1 240); do
-    if grep -q "nomad node commit round 0" "$BYZ_LOG_DIR/node0.log" 2>/dev/null && [ "$(grep -c 'quarantine peer' "$BYZ_LOG_DIR/node0.log" 2>/dev/null || true)" -ge 10 ]; then
+for _ in $(seq 1 900); do
+    c="$(grep -c 'nomad node commit round' "$BYZ_LOG_DIR/node0.log" 2>/dev/null || true)"
+    q="$(grep -c 'quarantine peer' "$BYZ_LOG_DIR/node0.log" 2>/dev/null || true)"
+    if [ "${c:-0}" -ge 3 ] && [ "${q:-0}" -ge 10 ]; then
         break
     fi
     sleep 0.05
 done
-grep -q "nomad node commit round 0 digest 0xca000001 canonical_votes 22 corrupted 0" "$BYZ_LOG_DIR/node0.log" || { tail -n 20 "$BYZ_LOG_DIR/node0.log" >&2; fail "live Byzantine quorum did not commit on node 0"; }
-QCOUNT="$(grep -c 'quarantine peer' "$BYZ_LOG_DIR/node0.log")"
-[ "$QCOUNT" -eq 10 ] || { tail -n 20 "$BYZ_LOG_DIR/node0.log" >&2; fail "node 0 quarantined $QCOUNT peers (expected 10)"; }
+tail -n 6 "$BYZ_LOG_DIR/node0.log" >&2 || true
+[ "$(grep -c 'nomad node commit round' "$BYZ_LOG_DIR/node0.log" 2>/dev/null || true)" -ge 3 ] || fail "live consensus node 0 did not commit 3 rounds"
+[ "$(grep -c 'quarantine peer' "$BYZ_LOG_DIR/node0.log" 2>/dev/null || true)" -eq 10 ] || fail "node 0 quarantined peers (expected 10)"
 grep -q 'reason equivocation' "$BYZ_LOG_DIR/node0.log" || fail "node 0 did not detect equivocation"
+grep -q 'nomad node commit round 0 value 0x1234abcd signatures 22 ' "$BYZ_LOG_DIR/node0.log" || { tail -n 20 "$BYZ_LOG_DIR/node0.log" >&2; fail "round 0 did not commit the configured value with 22 signatures"; }
 QIDS="$(awk '/quarantine peer/ {for(i=1;i<=NF;i++) if($i=="peer"){print $(i+1); break}}' "$BYZ_LOG_DIR/node0.log" | sort -n | tr '\n' ' ')"
 [ "$QIDS" = "2 5 8 11 14 17 20 23 26 29 " ] || fail "quarantined ids mismatch: $QIDS"
+NODE0_COMMITS="$TMP/node0_commits.txt"
+awk '/nomad node commit round/ {for(i=1;i<=NF;i++){if($i=="round") r=$(i+1); if($i=="value") v=$(i+1); if($i=="signatures") s=$(i+1)} print r, v, s}' "$BYZ_LOG_DIR/node0.log" | sort -n > "$NODE0_COMMITS"
+DISTINCT="$(awk '{print $2}' "$NODE0_COMMITS" | sort -u | wc -l | tr -d ' ')"
+[ "$DISTINCT" -ge 3 ] || fail "committed values are not distinct across rounds (distinct=$DISTINCT)"
+awk '$2 == "0x1234abcd" {found=1} END {exit found?0:1}' "$NODE0_COMMITS" || fail "configured arbitrary value missing from commits"
 HONEST_COMMITS=0
 for i in $(seq 0 31); do
     if [ $((i % 3)) -ne 2 ]; then
-        grep -q "nomad node commit round 0 digest 0xca000001 canonical_votes 22 corrupted 0" "$BYZ_LOG_DIR/node$i.log" || { tail -n 20 "$BYZ_LOG_DIR/node$i.log" >&2; fail "honest node $i did not commit"; }
+        log="$BYZ_LOG_DIR/node$i.log"
+        for _ in $(seq 1 400); do
+            cnt="$(grep -c 'nomad node commit round' "$log" 2>/dev/null || true)"
+            [ "${cnt:-0}" -ge 3 ] && break
+            sleep 0.05
+        done
+        cnt="$(grep -c 'nomad node commit round' "$log" 2>/dev/null || true)"
+        [ "${cnt:-0}" -ge 3 ] || { tail -n 20 "$log" >&2; fail "honest node $i did not commit 3 rounds"; }
+        awk '/nomad node commit round/ {for(k=1;k<=NF;k++){if($k=="round") r=$(k+1); if($k=="value") v=$(k+1); if($k=="signatures") s=$(k+1)} print r, v, s}' "$log" | sort -n > "$TMP/node_commits_$i.txt"
+        awk '$3 < 22 {bad=1} END {exit bad?1:0}' "$TMP/node_commits_$i.txt" || fail "honest node $i committed with fewer than 22 signatures"
         HONEST_COMMITS=$((HONEST_COMMITS + 1))
     fi
 done
 [ "$HONEST_COMMITS" -eq 22 ] || fail "expected 22 honest commits, got $HONEST_COMMITS"
+awk '/nomad node commit round/ {for(k=1;k<=NF;k++){if($k=="round") r=$(k+1); if($k=="value") v=$(k+1)} print r, v}' "$BYZ_LOG_DIR"/node*.log | sort -n | awk '{if (($1 in seen) && seen[$1] != $2) bad=1; seen[$1]=$2} END {exit bad?1:0}' || fail "honest nodes committed different values for the same round"
 CORRUPT="$(cat "$BYZ_LOG_DIR"/node*.log | grep 'nomad node commit' | grep -vc 'corrupted 0' || true)"
-[ "$CORRUPT" -eq 0 ] || fail "corrupted commit observed"
+[ "${CORRUPT:-0}" -eq 0 ] || fail "corrupted commit observed"
 "$COYOTE" verify-chain --file "$BYZ_LOG_DIR/node0.jsonl" > "$TMP/verify_byznet.log" 2>&1 || { cat "$TMP/verify_byznet.log" >&2; fail "verify live byzantine node ledger"; }
 assert_has "$TMP/verify_byznet.log" "result ok"
 [ "$(grep -c '"kind":"byzantine_quarantine"' "$BYZ_LOG_DIR/node0.jsonl")" -eq 10 ] || fail "live node0 ledger quarantine count"
 [ "$(grep -c '"kind":"capability_revoke"' "$BYZ_LOG_DIR/node0.jsonl")" -eq 10 ] || fail "live node0 ledger cap revoke count"
-[ "$(grep -c '"kind":"quorum_commit"' "$BYZ_LOG_DIR/node0.jsonl")" -eq 1 ] || fail "live node0 ledger quorum commit count"
+[ "$(grep -c '"kind":"quorum_commit"' "$BYZ_LOG_DIR/node0.jsonl")" -ge 3 ] || fail "live node0 ledger quorum commit count"
+grep -q '"quarantined":' "$BYZ_LOG_DIR/node0.jsonl.state.json" || fail "live node0 state file missing quarantined state"
 while read -r p; do kill "$p" 2>/dev/null || true; done < "$TMP/byz_node_pids"
 : > "$TMP/byz_node_pids"
 unset NOMAD_MESH_KEY_FILE
 export NOMAD_MESH_KEY='nomad-test-key-32-bytes-minimum!!'
-echo "  ✓ 32 live UDP node processes: 22 honest committed round 0 with 22 canonical votes, 10 equivocating peers (ids 2..29) quarantined with capability revoke, 0 corrupted commits"
+echo "  ✓ 32 live UDP node processes: 22 honest committed $DISTINCT distinct values with 22 Ed25519 signatures per round; 10 equivocating peers (2..29) quarantined; 0 corrupted commits"
 
 echo "ALL COYOTE-NOMAD PROOFS PASSED"
