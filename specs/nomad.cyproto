@@ -1,0 +1,13 @@
+# nomad.cyproto — witness-chain protocol for the consensus kernel.
+# Order mirrors the mission choreography: discovery, auction, fusion,
+# quorum commit, quarantine of equivocators, checkpoint-free rollback,
+# and partition heal.
+
+peer_discovery
+task_auction
+sensor_fusion
+quorum_vote
+quorum_commit
+quarantine
+rollback
+partition_heal

@@ -1,0 +1,11 @@
+{"from":"Scout","to":"Relay","label":"discover"}
+{"from":"Relay","to":"Lead","label":"peer"}
+{"from":"Lead","to":"Peer","label":"auction"}
+{"from":"Peer","to":"Lead","label":"bid"}
+{"from":"Lead","to":"Peer","label":"awarded"}
+{"from":"Lead","to":"Scout","label":"award"}
+{"from":"Scout","to":"Relay","label":"sensor"}
+{"from":"Relay","to":"Lead","label":"fusion"}
+{"from":"Lead","to":"Peer","label":"quorum"}
+{"from":"Peer","to":"Relay","label":"commit"}
+{"from":"Relay","to":"Scout","label":"heal"}

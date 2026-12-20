@@ -1,0 +1,21 @@
+COYOTE-NOMAD SOURCE-AVAILABLE LICENSE 1.0
+Copyright (c) 2026 coyote-nomad contributors. All rights reserved.
+
+Permission is granted to evaluate, copy, modify, and use this software
+for non-commercial research and testing, provided that this notice and
+the copyright notice are retained in all copies or substantial portions
+of the software. Commercial use, redistribution for a fee, or inclusion
+in a commercial product requires prior written permission from the
+copyright holder.
+
+THIS SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+The software is a research prototype. It is not certified for safety-
+critical, weapons, or aviation use. Simulation results do not
+constitute a guarantee of field performance on real radios or vehicles.

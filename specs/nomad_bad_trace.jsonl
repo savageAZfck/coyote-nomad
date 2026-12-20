@@ -1,0 +1,5 @@
+{"from":"Scout","to":"Relay","label":"discover"}
+{"from":"Relay","to":"Lead","label":"peer"}
+{"from":"Lead","to":"Peer","label":"auction"}
+{"from":"Peer","to":"Lead","label":"bid"}
+{"from":"Lead","to":"Peer","label":"bogus-label"}

@@ -1,0 +1,10 @@
+# nomad_bad.cyproto — wrong protocol order; conform must reject it.
+
+peer_discovery
+quorum_commit
+task_auction
+sensor_fusion
+quorum_vote
+quarantine
+rollback
+partition_heal

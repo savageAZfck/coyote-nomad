@@ -1,0 +1,8 @@
+/target/
+/bin/
+/coyote_out/
+/coyote_bench/
+/build/
+witness/*.jsonl
+witness/*.json
+!witness/.gitkeep

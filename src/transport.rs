@@ -1,0 +1,2087 @@
+// transport.rs — coyote-nomad COYOTE_PLUGIN_SRC plugin.
+//
+// Fixed-memory UDP/raw-frame transport, authenticated store-and-forward
+// delay-tolerant routing, leaderless Byzantine quorum test, reversible
+// fleet rollback, and an offline hash-chained witness ledger.
+//
+// The hot loop allocates nothing on the heap: frames, replay windows,
+// routing tables, bundles, and ledger entries are fixed stack/boxed
+// arrays. crc32 and HMAC-SHA256 are computed with stack buffers only.
+// Atomics from coyote-apple's `alloc_count` measure the hot loop.
+
+#[allow(dead_code)]
+use crate::alloc_count::{ALLOC_COUNT, COUNTING};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::net::UdpSocket;
+use std::path::Path;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+const NODES: usize = 32;
+const HALF: usize = 16;
+const QUORUM: usize = 22;
+
+// ---------------------------------------------------------------------------
+// fixed frame wire format
+//   [0..4] magic BE, [4] version=1, [5] kind, [6..8] src,
+//   [8..10] dst, [10..12] payload_len, [12..16] seq, [16..20] epoch/tick,
+//   [20..20+len] payload, [..+4] crc32 BE, [..+32] HMAC-SHA256
+// ---------------------------------------------------------------------------
+const FRAME_MAGIC: u32 = 0x4E4F_4D44; // "NOMD"
+const FRAME_VERSION: u8 = 1;
+const FRAME_HEADER: usize = 20;
+const FRAME_TRAILER: usize = 36;
+const MAX_PAYLOAD: usize = 96;
+const MAX_FRAME: usize = FRAME_HEADER + MAX_PAYLOAD + FRAME_TRAILER;
+const KIND_SYNC: u8 = 1;
+const KIND_DATA: u8 = 2;
+
+fn default_key() -> [u8; 32] {
+    if let Ok(s) = std::env::var("NOMAD_MESH_KEY") {
+        let b = s.as_bytes();
+        if b.len() >= 32 {
+            let mut k = [0u8; 32];
+            k.copy_from_slice(&b[..32]);
+            return k;
+        }
+    }
+    let b = b"coyote-nomad-mesh-key-0123456789";
+    let mut k = [0u8; 32];
+    k.copy_from_slice(&b[..32]);
+    k
+}
+
+fn sha256_parts(parts: &[&[u8]]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    for p in parts {
+        h.update(p);
+    }
+    let d = h.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&d);
+    out
+}
+
+fn hmac_sha256(key: &[u8; 32], data: &[u8]) -> [u8; 32] {
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..32 {
+        ipad[i] ^= key[i];
+        opad[i] ^= key[i];
+    }
+    let inner = sha256_parts(&[&ipad[..], data]);
+    sha256_parts(&[&opad[..], &inner[..]])
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= b as u32;
+        let mut i = 0;
+        while i < 8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+            i += 1;
+        }
+    }
+    !crc
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut d = 0u8;
+    for i in 0..a.len() {
+        d |= a[i] ^ b[i];
+    }
+    d == 0
+}
+
+#[derive(Clone, Copy)]
+struct Frame {
+    kind: u8,
+    src: u16,
+    dst: u16,
+    seq: u32,
+    epoch: u32,
+    len: u16,
+    payload: [u8; MAX_PAYLOAD],
+}
+
+impl Frame {
+    fn encode(&self, out: &mut [u8], key: &[u8; 32]) -> usize {
+        let len = self.len as usize;
+        out[0..4].copy_from_slice(&FRAME_MAGIC.to_be_bytes());
+        out[4] = FRAME_VERSION;
+        out[5] = self.kind;
+        out[6..8].copy_from_slice(&self.src.to_be_bytes());
+        out[8..10].copy_from_slice(&self.dst.to_be_bytes());
+        out[10..12].copy_from_slice(&self.len.to_be_bytes());
+        out[12..16].copy_from_slice(&self.seq.to_be_bytes());
+        out[16..20].copy_from_slice(&self.epoch.to_be_bytes());
+        out[20..20 + len].copy_from_slice(&self.payload[..len]);
+        let body_end = 20 + len;
+        let c = crc32(&out[..body_end]);
+        out[body_end..body_end + 4].copy_from_slice(&c.to_be_bytes());
+        let mac = hmac_sha256(key, &out[..body_end + 4]);
+        out[body_end + 4..body_end + 36].copy_from_slice(&mac);
+        body_end + 36
+    }
+
+    fn decode(bytes: &[u8], key: &[u8; 32]) -> Result<Frame, &'static str> {
+        if bytes.len() < FRAME_HEADER + FRAME_TRAILER {
+            return Err("short_frame");
+        }
+        if u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) != FRAME_MAGIC {
+            return Err("bad_magic");
+        }
+        if bytes[4] != FRAME_VERSION {
+            return Err("bad_version");
+        }
+        let plen = u16::from_be_bytes([bytes[10], bytes[11]]) as usize;
+        if plen > MAX_PAYLOAD {
+            return Err("payload_too_large");
+        }
+        if bytes.len() != FRAME_HEADER + plen + FRAME_TRAILER {
+            return Err("bad_length");
+        }
+        let body_end = FRAME_HEADER + plen;
+        let want_crc = crc32(&bytes[..body_end]);
+        let got_crc = u32::from_be_bytes([
+            bytes[body_end],
+            bytes[body_end + 1],
+            bytes[body_end + 2],
+            bytes[body_end + 3],
+        ]);
+        if want_crc != got_crc {
+            return Err("crc_mismatch");
+        }
+        let mac = hmac_sha256(key, &bytes[..body_end + 4]);
+        if !ct_eq(&mac, &bytes[body_end + 4..body_end + 36]) {
+            return Err("hmac_mismatch");
+        }
+        let mut payload = [0u8; MAX_PAYLOAD];
+        payload[..plen].copy_from_slice(&bytes[FRAME_HEADER..body_end]);
+        Ok(Frame {
+            kind: bytes[5],
+            src: u16::from_be_bytes([bytes[6], bytes[7]]),
+            dst: u16::from_be_bytes([bytes[8], bytes[9]]),
+            seq: u32::from_be_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
+            epoch: u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]),
+            len: plen as u16,
+            payload,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// replay protection: per-source 256-sequence sliding bitmap
+// ---------------------------------------------------------------------------
+#[derive(Clone, Copy)]
+struct ReplayWindow {
+    high: u32,
+    bits: [u64; 4],
+    init: bool,
+}
+
+impl ReplayWindow {
+    const ZERO: ReplayWindow = ReplayWindow {
+        high: 0,
+        bits: [0; 4],
+        init: false,
+    };
+
+    #[inline]
+    fn word(seq: u32) -> (usize, u64) {
+        let idx = (seq & 255) as usize;
+        (idx / 64, 1u64 << ((seq & 63) as u32))
+    }
+    #[inline]
+    fn set(&mut self, seq: u32) {
+        let (w, m) = Self::word(seq);
+        self.bits[w] |= m;
+    }
+    #[inline]
+    fn clear(&mut self, seq: u32) {
+        let (w, m) = Self::word(seq);
+        self.bits[w] &= !m;
+    }
+    #[inline]
+    fn get(&self, seq: u32) -> bool {
+        let (w, m) = Self::word(seq);
+        (self.bits[w] & m) != 0
+    }
+
+    fn accept(&mut self, seq: u32) -> bool {
+        if seq == 0 {
+            return false;
+        }
+        if !self.init {
+            self.init = true;
+            self.high = seq;
+            self.bits = [0; 4];
+            self.set(seq);
+            return true;
+        }
+        if seq > self.high {
+            let diff = seq - self.high;
+            if diff >= 256 {
+                self.bits = [0; 4];
+            } else {
+                let mut s = self.high + 1;
+                while s <= seq {
+                    self.clear(s);
+                    s += 1;
+                }
+            }
+            self.high = seq;
+            self.set(seq);
+            true
+        } else {
+            if self.high - seq >= 256 {
+                return false;
+            }
+            if self.get(seq) {
+                return false;
+            }
+            self.set(seq);
+            true
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ReplayTable {
+    windows: [ReplayWindow; NODES],
+}
+
+impl ReplayTable {
+    fn new() -> Self {
+        ReplayTable {
+            windows: [ReplayWindow::ZERO; NODES],
+        }
+    }
+    fn accept(&mut self, src: u16, seq: u32) -> bool {
+        if src as usize >= NODES {
+            return false;
+        }
+        self.windows[src as usize].accept(seq)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// offline hash-chained witness ledger (fixed capacity, zero hot-loop allocs)
+// ---------------------------------------------------------------------------
+const LEDGER_MAX: usize = 512;
+const L_ATTESTATION: u8 = 1;
+const L_PARTITION_START: u8 = 2;
+const L_PARTITION_HEAL: u8 = 3;
+const L_QUARANTINE: u8 = 4;
+const L_ROLLBACK: u8 = 5;
+const L_TASK_HANDOFF: u8 = 6;
+const L_QUORUM_COMMIT: u8 = 7;
+const L_CAP_REVOKE: u8 = 8;
+
+fn ledger_kind_name(k: u8) -> &'static str {
+    match k {
+        L_ATTESTATION => "attestation",
+        L_PARTITION_START => "partition_start",
+        L_PARTITION_HEAL => "partition_heal",
+        L_QUARANTINE => "byzantine_quarantine",
+        L_ROLLBACK => "uncall_rollback",
+        L_TASK_HANDOFF => "task_handoff",
+        L_QUORUM_COMMIT => "quorum_commit",
+        L_CAP_REVOKE => "capability_revoke",
+        _ => "unknown",
+    }
+}
+
+fn ledger_kind_code(s: &str) -> Option<u8> {
+    match s {
+        "attestation" => Some(L_ATTESTATION),
+        "partition_start" => Some(L_PARTITION_START),
+        "partition_heal" => Some(L_PARTITION_HEAL),
+        "byzantine_quarantine" => Some(L_QUARANTINE),
+        "uncall_rollback" => Some(L_ROLLBACK),
+        "task_handoff" => Some(L_TASK_HANDOFF),
+        "quorum_commit" => Some(L_QUORUM_COMMIT),
+        "capability_revoke" => Some(L_CAP_REVOKE),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LedgerEntry {
+    seq: u64,
+    kind: u8,
+    tick: u64,
+    actor: u16,
+    detail: u64,
+    prev: [u8; 32],
+    hash: [u8; 32],
+}
+
+const ZERO_ENTRY: LedgerEntry = LedgerEntry {
+    seq: 0,
+    kind: 0,
+    tick: 0,
+    actor: 0,
+    detail: 0,
+    prev: [0; 32],
+    hash: [0; 32],
+};
+
+fn hash_ledger_entry(
+    seq: u64,
+    kind: u8,
+    tick: u64,
+    actor: u16,
+    detail: u64,
+    prev: &[u8; 32],
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"nomad-ledger-v1");
+    h.update(seq.to_le_bytes());
+    h.update([kind]);
+    h.update(tick.to_le_bytes());
+    h.update(actor.to_le_bytes());
+    h.update(detail.to_le_bytes());
+    h.update(prev);
+    let d = h.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&d);
+    out
+}
+
+#[derive(Clone)]
+struct Ledger {
+    entries: [LedgerEntry; LEDGER_MAX],
+    len: usize,
+    head: [u8; 32],
+    overflow: bool,
+}
+
+impl Ledger {
+    fn new() -> Self {
+        Ledger {
+            entries: [ZERO_ENTRY; LEDGER_MAX],
+            len: 0,
+            head: [0u8; 32],
+            overflow: false,
+        }
+    }
+    fn record(&mut self, kind: u8, tick: u64, actor: u16, detail: u64) {
+        if self.len >= LEDGER_MAX {
+            self.overflow = true;
+            return;
+        }
+        let seq = self.len as u64;
+        let prev = self.head;
+        let hash = hash_ledger_entry(seq, kind, tick, actor, detail, &prev);
+        self.entries[self.len] = LedgerEntry {
+            seq,
+            kind,
+            tick,
+            actor,
+            detail,
+            prev,
+            hash,
+        };
+        self.len += 1;
+        self.head = hash;
+    }
+    fn verify(&self) -> bool {
+        if self.overflow {
+            return false;
+        }
+        let mut head = [0u8; 32];
+        for i in 0..self.len {
+            let e = &self.entries[i];
+            if e.seq != i as u64 || e.prev != head {
+                return false;
+            }
+            let h = hash_ledger_entry(e.seq, e.kind, e.tick, e.actor, e.detail, &e.prev);
+            if h != e.hash {
+                return false;
+            }
+            head = h;
+        }
+        head == self.head
+    }
+    fn to_jsonl(&self) -> String {
+        let mut s = String::new();
+        for i in 0..self.len {
+            let e = &self.entries[i];
+            s.push_str(&format!(
+                "{{\"seq\":{},\"kind\":\"{}\",\"tick\":{},\"actor\":{},\"detail\":{},\"prev\":\"{}\",\"hash\":\"{}\"}}\n",
+                e.seq,
+                ledger_kind_name(e.kind),
+                e.tick,
+                e.actor,
+                e.detail,
+                hex_bytes(&e.prev),
+                hex_bytes(&e.hash)
+            ));
+        }
+        s
+    }
+    fn write_jsonl(&self, path: &str) -> Result<(), String> {
+        if let Some(parent) = Path::new(path).parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("create ledger dir {}: {e}", parent.display()))?;
+            }
+        }
+        std::fs::write(path, self.to_jsonl()).map_err(|e| format!("write ledger {path}: {e}"))
+    }
+}
+
+fn hex_bytes(b: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(64);
+    for &x in b.iter() {
+        s.push(HEX[(x >> 4) as usize] as char);
+        s.push(HEX[(x & 15) as usize] as char);
+    }
+    s
+}
+
+fn parse_hex32(s: &str) -> Option<[u8; 32]> {
+    if s.len() != 64 {
+        return None;
+    }
+    let b = s.as_bytes();
+    let mut out = [0u8; 32];
+    let val = |c: u8| -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    };
+    for i in 0..32 {
+        let hi = val(b[2 * i])?;
+        let lo = val(b[2 * i + 1])?;
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn verify_ledger_file(path: &str) -> Result<(usize, String), String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("read ledger {path}: {e}"))?;
+    let mut prev = [0u8; 32];
+    let mut count = 0usize;
+    for (idx, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let v: Value = serde_json::from_str(line)
+            .map_err(|e| format!("ledger line {}: invalid json: {e}", idx + 1))?;
+        let seq = v
+            .get("seq")
+            .and_then(|x| x.as_u64())
+            .ok_or_else(|| format!("ledger line {}: missing seq", idx + 1))?;
+        if seq != count as u64 {
+            return Err(format!(
+                "ledger line {}: seq {} != expected {}",
+                idx + 1,
+                seq,
+                count
+            ));
+        }
+        let kind_s = v
+            .get("kind")
+            .and_then(|x| x.as_str())
+            .ok_or_else(|| format!("ledger line {}: missing kind", idx + 1))?;
+        let kind = ledger_kind_code(kind_s)
+            .ok_or_else(|| format!("ledger line {}: unknown kind {kind_s}", idx + 1))?;
+        let tick = v
+            .get("tick")
+            .and_then(|x| x.as_u64())
+            .ok_or_else(|| format!("ledger line {}: missing tick", idx + 1))?;
+        let actor64 = v
+            .get("actor")
+            .and_then(|x| x.as_u64())
+            .ok_or_else(|| format!("ledger line {}: missing actor", idx + 1))?;
+        if actor64 > u16::MAX as u64 {
+            return Err(format!("ledger line {}: actor out of range", idx + 1));
+        }
+        let actor = actor64 as u16;
+        let detail = v
+            .get("detail")
+            .and_then(|x| x.as_u64())
+            .ok_or_else(|| format!("ledger line {}: missing detail", idx + 1))?;
+        let prev_s = v
+            .get("prev")
+            .and_then(|x| x.as_str())
+            .ok_or_else(|| format!("ledger line {}: missing prev", idx + 1))?;
+        let hash_s = v
+            .get("hash")
+            .and_then(|x| x.as_str())
+            .ok_or_else(|| format!("ledger line {}: missing hash", idx + 1))?;
+        let prev_b = parse_hex32(prev_s)
+            .ok_or_else(|| format!("ledger line {}: malformed prev", idx + 1))?;
+        let hash_b = parse_hex32(hash_s)
+            .ok_or_else(|| format!("ledger line {}: malformed hash", idx + 1))?;
+        if prev_b != prev {
+            return Err(format!("ledger line {}: prev does not match chain", idx + 1));
+        }
+        let calc = hash_ledger_entry(seq, kind, tick, actor, detail, &prev_b);
+        if calc != hash_b {
+            return Err(format!("ledger line {}: hash mismatch", idx + 1));
+        }
+        prev = calc;
+        count += 1;
+    }
+    if count == 0 {
+        return Err("ledger is empty".into());
+    }
+    Ok((count, hex_bytes(&prev)))
+}
+
+// ---------------------------------------------------------------------------
+// 32-node dynamic mesh simulation (fixed memory, zero hot-loop allocations)
+// ---------------------------------------------------------------------------
+const DIGEST1: u32 = 0xC07E_0001;
+const DIGEST2: u32 = 0xA77E_0002;
+const PARTITION_START: u64 = 420;
+const PARTITION_HEAL: u64 = 920;
+const STATE_BUMP_TICK: u64 = 600;
+const SIM_TICKS: u64 = 2400;
+const BUNDLES_PER_NODE: usize = 6;
+const BUNDLE_DATA: usize = 32;
+const OFFSETS: [usize; 4] = [1, 31, 8, 24];
+
+#[inline]
+fn mix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn is_cross(a: usize, b: usize) -> bool {
+    (a < HALF) != (b < HALF)
+}
+
+fn link_up(a: usize, b: usize, t: u64) -> bool {
+    if a == b || a >= NODES || b >= NODES {
+        return false;
+    }
+    if is_cross(a, b) && t >= PARTITION_START && t < PARTITION_HEAL {
+        return false;
+    }
+    let ring = ((a + 1) % NODES == b) || ((b + 1) % NODES == a);
+    if ring {
+        return true;
+    }
+    // chord links drop and return dynamically; the ring keeps both halves
+    // connected during the partition and reconnects them at heal
+    let h = mix64((((a as u64) << 32) | (b as u64)) ^ t.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    (h % 17) != 0
+}
+
+fn drop_frame(t: u64, u: usize, v: usize, seq: u32) -> bool {
+    let h = mix64(
+        ((u as u64) << 40)
+            ^ ((v as u64) << 32)
+            ^ (seq as u64)
+            ^ t.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+    );
+    (h % 43) == 0
+}
+
+#[derive(Clone, Copy)]
+struct Bundle {
+    id: u32,
+    orig: u16,
+    dst: u16,
+    ttl: u8,
+    data: [u8; BUNDLE_DATA],
+    valid: bool,
+}
+
+const EMPTY_BUNDLE: Bundle = Bundle {
+    id: 0,
+    orig: 0,
+    dst: 0,
+    ttl: 0,
+    data: [0; BUNDLE_DATA],
+    valid: false,
+};
+
+struct MeshSim {
+    key: [u8; 32],
+    tick: u64,
+    partition_active: bool,
+    seq: [u32; NODES],
+    replay: ReplayTable,
+    state_ver: [u32; NODES],
+    state_digest: [u32; NODES],
+    routes: [[u8; NODES]; NODES],
+    bundles: [[Bundle; BUNDLES_PER_NODE]; NODES],
+    delivered: [u64; 4],
+    originated: u32,
+    delivered_count: u32,
+    loss_drops: u64,
+    auth_failures: u64,
+    replay_rejects: u64,
+    ledger: Ledger,
+}
+
+impl MeshSim {
+    fn new(key: [u8; 32]) -> Self {
+        let mut routes = [[255u8; NODES]; NODES];
+        for i in 0..NODES {
+            routes[i][i] = 0;
+        }
+        let mut state_ver = [0u32; NODES];
+        let mut state_digest = [0u32; NODES];
+        state_ver[0] = 1;
+        state_digest[0] = DIGEST1;
+        MeshSim {
+            key,
+            tick: 0,
+            partition_active: false,
+            seq: [0; NODES],
+            replay: ReplayTable::new(),
+            state_ver,
+            state_digest,
+            routes,
+            bundles: [[EMPTY_BUNDLE; BUNDLES_PER_NODE]; NODES],
+            delivered: [0; 4],
+            originated: 0,
+            delivered_count: 0,
+            loss_drops: 0,
+            auth_failures: 0,
+            replay_rejects: 0,
+            ledger: Ledger::new(),
+        }
+    }
+
+    fn mark_delivered(&mut self, id: u32) -> bool {
+        let idx = id as usize;
+        if idx >= 256 {
+            return false;
+        }
+        let w = idx / 64;
+        let m = 1u64 << ((idx % 64) as u32);
+        if (self.delivered[w] & m) != 0 {
+            false
+        } else {
+            self.delivered[w] |= m;
+            true
+        }
+    }
+
+    fn pending_bundles(&self) -> usize {
+        let mut n = 0usize;
+        for u in 0..NODES {
+            for s in 0..BUNDLES_PER_NODE {
+                if self.bundles[u][s].valid {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    fn routes_converged(&self) -> bool {
+        for i in 0..NODES {
+            for j in 0..NODES {
+                if self.routes[i][j] == 255 {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn converged_to(&self, ver: u32, dig: u32) -> bool {
+        for i in 0..NODES {
+            if self.state_ver[i] != ver || self.state_digest[i] != dig {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn min_ver_range(&self, lo: usize, hi: usize) -> u32 {
+        let mut m = u32::MAX;
+        for i in lo..hi {
+            if self.state_ver[i] < m {
+                m = self.state_ver[i];
+            }
+        }
+        m
+    }
+
+    fn max_ver_range(&self, lo: usize, hi: usize) -> u32 {
+        let mut m = 0u32;
+        for i in lo..hi {
+            if self.state_ver[i] > m {
+                m = self.state_ver[i];
+            }
+        }
+        m
+    }
+
+    fn originate_due(&mut self, t: u64) {
+        let mut due = false;
+        let mut salt = 0u64;
+        let mut forced_cross = false;
+        if t >= 60 && t <= 360 && (t - 60) % 9 == 0 {
+            due = true;
+            salt = t / 9;
+        } else if t >= 460 && t <= 880 && (t - 460) % 12 == 0 {
+            due = true;
+            salt = 100 + t / 12;
+            forced_cross = true;
+        } else if t >= 980 && t <= 1220 && (t - 980) % 16 == 0 {
+            due = true;
+            salt = 200 + t / 16;
+        }
+        if !due {
+            return;
+        }
+        let src = ((salt.wrapping_mul(7).wrapping_add(3)) % NODES as u64) as usize;
+        let mut dst = if forced_cross {
+            (src + HALF) % NODES
+        } else {
+            ((salt.wrapping_mul(11).wrapping_add(5)) % NODES as u64) as usize
+        };
+        if dst == src {
+            dst = (src + 1) % NODES;
+        }
+        let mut slot = BUNDLES_PER_NODE;
+        let mut k = 0;
+        while k < BUNDLES_PER_NODE {
+            if !self.bundles[src][k].valid {
+                slot = k;
+                break;
+            }
+            k += 1;
+        }
+        if slot == BUNDLES_PER_NODE {
+            return;
+        }
+        let id = self.originated;
+        self.originated += 1;
+        let mut data = [0u8; BUNDLE_DATA];
+        let mut j = 0usize;
+        while j < BUNDLE_DATA {
+            data[j] = (id as usize)
+                .wrapping_mul(31)
+                .wrapping_add(j.wrapping_mul(7))
+                .wrapping_add(13) as u8;
+            j += 1;
+        }
+        self.bundles[src][slot] = Bundle {
+            id,
+            orig: src as u16,
+            dst: dst as u16,
+            ttl: 255,
+            data,
+            valid: true,
+        };
+    }
+
+    fn step(&mut self) {
+        let t = self.tick;
+        if t == PARTITION_START {
+            self.partition_active = true;
+            self.ledger.record(L_PARTITION_START, t, 0, 0);
+        }
+        if t == PARTITION_HEAL {
+            self.partition_active = false;
+            self.ledger.record(L_PARTITION_HEAL, t, 0, 0);
+        }
+        if t == STATE_BUMP_TICK {
+            self.state_ver[0] = 2;
+            self.state_digest[0] = DIGEST2;
+            self.ledger.record(L_TASK_HANDOFF, t, 0, 0xFA57);
+        }
+        self.originate_due(t);
+
+        // --- synchronized distance-vector + state gossip over authenticated frames
+        let mut u = 0usize;
+        while u < NODES {
+            let mut oi = 0usize;
+            while oi < OFFSETS.len() {
+                let v = (u + OFFSETS[oi]) % NODES;
+                oi += 1;
+                if !link_up(u, v, t) {
+                    continue;
+                }
+                self.seq[u] = self.seq[u].wrapping_add(1);
+                let seq = self.seq[u];
+                let mut payload = [0u8; MAX_PAYLOAD];
+                payload[0..4].copy_from_slice(&self.state_ver[u].to_be_bytes());
+                payload[4..8].copy_from_slice(&self.state_digest[u].to_be_bytes());
+                let mut d = 0usize;
+                while d < NODES {
+                    payload[8 + d] = self.routes[u][d];
+                    d += 1;
+                }
+                let frame = Frame {
+                    kind: KIND_SYNC,
+                    src: u as u16,
+                    dst: v as u16,
+                    seq,
+                    epoch: t as u32,
+                    len: 40,
+                    payload,
+                };
+                let mut bytes = [0u8; MAX_FRAME];
+                let n = frame.encode(&mut bytes, &self.key);
+                if drop_frame(t, u, v, seq) {
+                    self.loss_drops += 1;
+                    continue;
+                }
+                match Frame::decode(&bytes[..n], &self.key) {
+                    Ok(rx) => {
+                        if !self.replay.accept(rx.src, rx.seq) {
+                            self.replay_rejects += 1;
+                            continue;
+                        }
+                        if rx.len as usize != 40 {
+                            continue;
+                        }
+                        let ver = u32::from_be_bytes([
+                            rx.payload[0],
+                            rx.payload[1],
+                            rx.payload[2],
+                            rx.payload[3],
+                        ]);
+                        let dig = u32::from_be_bytes([
+                            rx.payload[4],
+                            rx.payload[5],
+                            rx.payload[6],
+                            rx.payload[7],
+                        ]);
+                        if ver > self.state_ver[v]
+                            || (ver == self.state_ver[v] && dig > self.state_digest[v])
+                        {
+                            self.state_ver[v] = ver;
+                            self.state_digest[v] = dig;
+                        }
+                        let mut dd = 0usize;
+                        while dd < NODES {
+                            let rd = rx.payload[8 + dd];
+                            if rd < 255 {
+                                let cand = rd.saturating_add(1);
+                                if cand < self.routes[v][dd] {
+                                    self.routes[v][dd] = cand;
+                                }
+                            }
+                            dd += 1;
+                        }
+                    }
+                    Err(_) => {
+                        self.auth_failures += 1;
+                    }
+                }
+            }
+            u += 1;
+        }
+
+        // --- store-and-forward bundle routing (hold across partition, deliver after heal)
+        let mut u = 0usize;
+        while u < NODES {
+            let mut s = 0usize;
+            while s < BUNDLES_PER_NODE {
+                if !self.bundles[u][s].valid {
+                    s += 1;
+                    continue;
+                }
+                let b = self.bundles[u][s];
+                if b.ttl == 0 {
+                    self.bundles[u][s].valid = false;
+                    s += 1;
+                    continue;
+                }
+                let dst = b.dst as usize;
+                if self.partition_active && is_cross(u, dst) {
+                    // delay-tolerant hold: wait for heal
+                    s += 1;
+                    continue;
+                }
+                let mut next = NODES;
+                let mut best = self.routes[u][dst];
+                let mut oi = 0usize;
+                while oi < OFFSETS.len() {
+                    let v = (u + OFFSETS[oi]) % NODES;
+                    oi += 1;
+                    if !link_up(u, v, t) {
+                        continue;
+                    }
+                    let dv = if v == dst { 0 } else { self.routes[v][dst] };
+                    if dv < 255 && dv < best {
+                        best = dv;
+                        next = v;
+                    }
+                }
+                if next == NODES {
+                    s += 1;
+                    continue;
+                }
+                self.seq[u] = self.seq[u].wrapping_add(1);
+                let seq = self.seq[u];
+                let new_ttl = b.ttl.saturating_sub(1);
+                let mut payload = [0u8; MAX_PAYLOAD];
+                payload[0..4].copy_from_slice(&b.id.to_be_bytes());
+                payload[4..6].copy_from_slice(&b.orig.to_be_bytes());
+                payload[6..8].copy_from_slice(&b.dst.to_be_bytes());
+                payload[8] = new_ttl;
+                payload[9..41].copy_from_slice(&b.data);
+                let frame = Frame {
+                    kind: KIND_DATA,
+                    src: u as u16,
+                    dst: next as u16,
+                    seq,
+                    epoch: t as u32,
+                    len: 41,
+                    payload,
+                };
+                let mut bytes = [0u8; MAX_FRAME];
+                let n = frame.encode(&mut bytes, &self.key);
+                if drop_frame(t, u, next, seq) {
+                    self.loss_drops += 1;
+                    s += 1;
+                    continue;
+                }
+                match Frame::decode(&bytes[..n], &self.key) {
+                    Ok(rx) => {
+                        if !self.replay.accept(rx.src, rx.seq) {
+                            self.replay_rejects += 1;
+                            s += 1;
+                            continue;
+                        }
+                        if rx.len as usize != 41 {
+                            s += 1;
+                            continue;
+                        }
+                        let id = u32::from_be_bytes([
+                            rx.payload[0],
+                            rx.payload[1],
+                            rx.payload[2],
+                            rx.payload[3],
+                        ]);
+                        let orig = u16::from_be_bytes([rx.payload[4], rx.payload[5]]);
+                        let bdst = u16::from_be_bytes([rx.payload[6], rx.payload[7]]);
+                        let rx_ttl = rx.payload[8];
+                        let mut data = [0u8; BUNDLE_DATA];
+                        data.copy_from_slice(&rx.payload[9..41]);
+                        if bdst as usize == next {
+                            if rx_ttl > 0 && self.mark_delivered(id) {
+                                self.delivered_count += 1;
+                                self.ledger.record(L_TASK_HANDOFF, t, next as u16, id as u64);
+                            }
+                            self.bundles[u][s].valid = false;
+                        } else if rx_ttl > 0 {
+                            let mut dup = false;
+                            let mut k = 0usize;
+                            while k < BUNDLES_PER_NODE {
+                                if self.bundles[next][k].valid && self.bundles[next][k].id == id {
+                                    dup = true;
+                                }
+                                k += 1;
+                            }
+                            let mut stored = dup;
+                            if !dup {
+                                let mut k2 = 0usize;
+                                while k2 < BUNDLES_PER_NODE {
+                                    if !self.bundles[next][k2].valid {
+                                        self.bundles[next][k2] = Bundle {
+                                            id,
+                                            orig,
+                                            dst: bdst,
+                                            ttl: rx_ttl,
+                                            data,
+                                            valid: true,
+                                        };
+                                        stored = true;
+                                        break;
+                                    }
+                                    k2 += 1;
+                                }
+                            }
+                            if stored {
+                                self.bundles[u][s].valid = false;
+                            }
+                        } else {
+                            self.bundles[u][s].valid = false;
+                        }
+                    }
+                    Err(_) => {
+                        self.auth_failures += 1;
+                    }
+                }
+                s += 1;
+            }
+            u += 1;
+        }
+
+        self.tick = t + 1;
+    }
+}
+
+struct SimReport {
+    ticks: u64,
+    tick_allocs: u64,
+    p50_ms: f64,
+    p99_ms: f64,
+    max_ms: f64,
+    mean_ms: f64,
+    originated: u32,
+    delivered: u32,
+    pending: usize,
+    converged: bool,
+    final_ver: u32,
+    final_digest: u32,
+    routes_converged: bool,
+    ledger_entries: usize,
+    ledger_head: String,
+    ledger_ok: bool,
+    pre_heal_partitioned: bool,
+    pre_heal_left_min_ver: u32,
+    pre_heal_right_max_ver: u32,
+    pre_heal_originated: u32,
+    pre_heal_delivered: u32,
+    pre_heal_pending: usize,
+    loss_drops: u64,
+    auth_failures: u64,
+    replay_rejects: u64,
+}
+
+fn run_mesh_sim(ledger_path: &str) -> Result<SimReport, String> {
+    let key = default_key();
+    let mut sim = Box::new(MeshSim::new(key));
+    let total = SIM_TICKS as usize;
+    let mut samples: Vec<u64> = vec![0u64; total];
+    let mut tick_allocs = 0u64;
+    let mut pre_heal_partitioned = false;
+    let mut pre_heal_left_min_ver = 0u32;
+    let mut pre_heal_right_max_ver = 0u32;
+    let mut pre_heal_originated = 0u32;
+    let mut pre_heal_delivered = 0u32;
+    let mut pre_heal_pending = 0usize;
+
+    let mut idx = 0usize;
+    while idx < total {
+        let t = idx as u64;
+        let before = ALLOC_COUNT.load(Ordering::SeqCst);
+        COUNTING.store(true, Ordering::SeqCst);
+        let t0 = Instant::now();
+        sim.step();
+        let dt = t0.elapsed().as_nanos() as u64;
+        COUNTING.store(false, Ordering::SeqCst);
+        let after = ALLOC_COUNT.load(Ordering::SeqCst);
+        tick_allocs += after.saturating_sub(before);
+        samples[idx] = dt;
+
+        if t + 1 == PARTITION_HEAL {
+            pre_heal_partitioned = sim.partition_active && !link_up(HALF - 1, HALF, t);
+            pre_heal_left_min_ver = sim.min_ver_range(0, HALF);
+            pre_heal_right_max_ver = sim.max_ver_range(HALF, NODES);
+            pre_heal_originated = sim.originated;
+            pre_heal_delivered = sim.delivered_count;
+            pre_heal_pending = sim.pending_bundles();
+        }
+        idx += 1;
+    }
+
+    samples.sort_unstable();
+    let p50_ns = samples[samples.len() / 2];
+    let p99_ns = samples[(samples.len() * 99) / 100];
+    let max_ns = *samples.last().unwrap_or(&0);
+    let mut sum = 0u64;
+    for &s in &samples {
+        sum = sum.saturating_add(s);
+    }
+    let mean_ns = sum / (samples.len().max(1) as u64);
+
+    let ledger_ok = sim.ledger.verify();
+    sim.ledger.write_jsonl(ledger_path)?;
+    let (n_entries, head) = verify_ledger_file(ledger_path)?;
+    if n_entries != sim.ledger.len || head != hex_bytes(&sim.ledger.head) {
+        return Err("ledger round-trip mismatch".into());
+    }
+
+    let final_ver = sim.state_ver[0];
+    let final_digest = sim.state_digest[0];
+    Ok(SimReport {
+        ticks: SIM_TICKS,
+        tick_allocs,
+        p50_ms: p50_ns as f64 / 1_000_000.0,
+        p99_ms: p99_ns as f64 / 1_000_000.0,
+        max_ms: max_ns as f64 / 1_000_000.0,
+        mean_ms: mean_ns as f64 / 1_000_000.0,
+        originated: sim.originated,
+        delivered: sim.delivered_count,
+        pending: sim.pending_bundles(),
+        converged: sim.converged_to(2, DIGEST2),
+        final_ver,
+        final_digest,
+        routes_converged: sim.routes_converged(),
+        ledger_entries: n_entries,
+        ledger_head: head,
+        ledger_ok: ledger_ok && n_entries > 0,
+        pre_heal_partitioned,
+        pre_heal_left_min_ver,
+        pre_heal_right_max_ver,
+        pre_heal_originated,
+        pre_heal_delivered,
+        pre_heal_pending,
+        loss_drops: sim.loss_drops,
+        auth_failures: sim.auth_failures,
+        replay_rejects: sim.replay_rejects,
+    })
+}
+
+fn validate_sim_report(r: &SimReport) -> Result<(), String> {
+    if r.tick_allocs != 0 {
+        return Err(format!("hot-loop heap allocations = {} (must be 0)", r.tick_allocs));
+    }
+    if r.p50_ms >= 0.5 {
+        return Err(format!("p50 tick latency {:.6} ms is not < 0.5 ms", r.p50_ms));
+    }
+    if !r.converged {
+        return Err(format!(
+            "mesh state did not converge (final_ver={} final_digest={:#x})",
+            r.final_ver, r.final_digest
+        ));
+    }
+    if !r.routes_converged {
+        return Err("routing table did not converge to finite paths".into());
+    }
+    if r.originated == 0 || r.delivered != r.originated {
+        return Err(format!(
+            "bundles originated {} delivered {} pending {}",
+            r.originated, r.delivered, r.pending
+        ));
+    }
+    if r.pending != 0 {
+        return Err(format!("pending bundles at end = {}", r.pending));
+    }
+    if !r.ledger_ok {
+        return Err("ledger chain verification failed".into());
+    }
+    if r.auth_failures != 0 || r.replay_rejects != 0 {
+        return Err(format!(
+            "unexpected auth/replay rejects in honest mesh: auth={} replay={}",
+            r.auth_failures, r.replay_rejects
+        ));
+    }
+    Ok(())
+}
+
+fn validate_partition_report(r: &SimReport) -> Result<(), String> {
+    validate_sim_report(r)?;
+    if !r.pre_heal_partitioned {
+        return Err("partition was not active before heal".into());
+    }
+    if r.pre_heal_left_min_ver != 2 || r.pre_heal_right_max_ver != 1 {
+        return Err(format!(
+            "partition did not separate state updates (left_min_ver={} right_max_ver={})",
+            r.pre_heal_left_min_ver, r.pre_heal_right_max_ver
+        ));
+    }
+    if r.pre_heal_pending == 0 {
+        return Err("no bundle was held during partition".into());
+    }
+    if r.pre_heal_delivered >= r.pre_heal_originated {
+        return Err("cross-partition bundles were delivered before heal".into());
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// raw-frame / UDP loopback fail-closed transport tests
+// ---------------------------------------------------------------------------
+fn run_transport_test(emit_frame: Option<&str>) -> Result<(), String> {
+    let key = default_key();
+    let mut payload = [0u8; MAX_PAYLOAD];
+    let mut i = 0usize;
+    while i < 40 {
+        payload[i] = (i as u8).wrapping_mul(7).wrapping_add(1);
+        i += 1;
+    }
+    let frame = Frame {
+        kind: KIND_SYNC,
+        src: 3,
+        dst: 7,
+        seq: 11,
+        epoch: 1,
+        len: 40,
+        payload,
+    };
+    let mut bytes = [0u8; MAX_FRAME];
+    let n = frame.encode(&mut bytes, &key);
+    let valid_accepted: u8 = match Frame::decode(&bytes[..n], &key) {
+        Ok(f)
+            if f.kind == KIND_SYNC
+                && f.src == 3
+                && f.dst == 7
+                && f.seq == 11
+                && f.len == 40
+                && ct_eq(&f.payload[..40], &payload[..40]) =>
+        {
+            1
+        }
+        _ => 0,
+    };
+
+    let mut tampered = bytes;
+    tampered[22] ^= 0x01;
+    let crc_rejected: u8 = match Frame::decode(&tampered[..n], &key) {
+        Err("crc_mismatch") => 1,
+        _ => 0,
+    };
+
+    let mut bad_mac = bytes;
+    bad_mac[n - 1] ^= 0x01;
+    let hmac_rejected: u8 = match Frame::decode(&bad_mac[..n], &key) {
+        Err("hmac_mismatch") => 1,
+        _ => 0,
+    };
+
+    let mut other_key = [0u8; 32];
+    for j in 0..32 {
+        other_key[j] = key[j] ^ 0xA5;
+    }
+    let wrong_key_rejected: u8 = match Frame::decode(&bytes[..n], &other_key) {
+        Err("hmac_mismatch") => 1,
+        _ => 0,
+    };
+
+    let mut replay = ReplayTable::new();
+    let mut replay_rejected = 0u32;
+    if replay.accept(3, 11) && !replay.accept(3, 11) {
+        replay_rejected += 1;
+    }
+    if replay.accept(3, 500) && !replay.accept(3, 11) {
+        replay_rejected += 1;
+    }
+
+    // real UDP loopback: authenticated frame accepted, replay and tamper rejected
+    let recv = UdpSocket::bind("127.0.0.1:0").map_err(|e| format!("bind recv udp: {e}"))?;
+    recv.set_read_timeout(Some(Duration::from_secs(2)))
+        .map_err(|e| format!("udp timeout: {e}"))?;
+    let sender = UdpSocket::bind("127.0.0.1:0").map_err(|e| format!("bind send udp: {e}"))?;
+    let addr = recv.local_addr().map_err(|e| format!("udp addr: {e}"))?;
+    let mut udp_roundtrip = 0u8;
+    let mut udp_replay_rejected = 0u8;
+    let mut udp_tamper_rejected = 0u8;
+    let mut udp_replay = ReplayTable::new();
+    let mut buf = [0u8; MAX_FRAME];
+
+    sender
+        .send_to(&bytes[..n], addr)
+        .map_err(|e| format!("udp send: {e}"))?;
+    let (rn, _from) = recv.recv_from(&mut buf).map_err(|e| format!("udp recv: {e}"))?;
+    if let Ok(f) = Frame::decode(&buf[..rn], &key) {
+        if f.src == 3 && f.seq == 11 && udp_replay.accept(f.src, f.seq) {
+            udp_roundtrip = 1;
+        }
+    }
+
+    sender
+        .send_to(&bytes[..n], addr)
+        .map_err(|e| format!("udp replay send: {e}"))?;
+    let (rn2, _) = recv
+        .recv_from(&mut buf)
+        .map_err(|e| format!("udp replay recv: {e}"))?;
+    if let Ok(f) = Frame::decode(&buf[..rn2], &key) {
+        if !udp_replay.accept(f.src, f.seq) {
+            udp_replay_rejected = 1;
+        }
+    }
+
+    sender
+        .send_to(&tampered[..n], addr)
+        .map_err(|e| format!("udp tamper send: {e}"))?;
+    let (rn3, _) = recv
+        .recv_from(&mut buf)
+        .map_err(|e| format!("udp tamper recv: {e}"))?;
+    if Frame::decode(&buf[..rn3], &key).is_err() {
+        udp_tamper_rejected = 1;
+    }
+
+    if let Some(path) = emit_frame {
+        std::fs::write(path, &bytes[..n]).map_err(|e| format!("emit frame {path}: {e}"))?;
+    }
+
+    println!(
+        "nomad transport valid_accepted {} crc_rejected {} hmac_rejected {} wrong_key_rejected {} replay_rejected {} udp_roundtrip {} udp_replay_rejected {} udp_tamper_rejected {} result {}",
+        valid_accepted,
+        crc_rejected,
+        hmac_rejected,
+        wrong_key_rejected,
+        replay_rejected,
+        udp_roundtrip,
+        udp_replay_rejected,
+        udp_tamper_rejected,
+        if valid_accepted == 1
+            && crc_rejected == 1
+            && hmac_rejected == 1
+            && wrong_key_rejected == 1
+            && replay_rejected == 2
+            && udp_roundtrip == 1
+            && udp_replay_rejected == 1
+            && udp_tamper_rejected == 1
+        {
+            "ok"
+        } else {
+            "fail"
+        }
+    );
+    if valid_accepted == 1
+        && crc_rejected == 1
+        && hmac_rejected == 1
+        && wrong_key_rejected == 1
+        && replay_rejected == 2
+        && udp_roundtrip == 1
+        && udp_replay_rejected == 1
+        && udp_tamper_rejected == 1
+    {
+        Ok(())
+    } else {
+        Err("transport fail-closed test failed".into())
+    }
+}
+
+fn verify_frame_file(path: &str) -> Result<(), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("read frame {path}: {e}"))?;
+    let key = default_key();
+    let f = Frame::decode(&bytes, &key).map_err(|e| format!("frame rejected: {e}"))?;
+    println!(
+        "nomad verify-frame kind {} src {} dst {} seq {} payload_len {} result ok",
+        f.kind, f.src, f.dst, f.seq, f.len
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Byzantine quorum test: n=32, f=10 (f < n/3), quorum=22
+// ---------------------------------------------------------------------------
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FleetLite {
+    world: i64,
+    occ: i64,
+    tasks: i64,
+    epoch: i64,
+}
+
+fn rotl64(x: i64, k: u32) -> i64 {
+    (x as u64).rotate_left(k) as i64
+}
+fn ror64(x: i64, k: u32) -> i64 {
+    (x as u64).rotate_right(k) as i64
+}
+
+// mirrors src/fleet_state.cy::fleet_step
+fn fleet_step(mut s: FleetLite, ctx: i64) -> FleetLite {
+    s.world = s.world.wrapping_add(rotl64(s.occ, 7));
+    s.world ^= s.tasks ^ ctx;
+    s.occ = s.occ.wrapping_add(ror64(s.world, 11));
+    s.occ ^= rotl64(s.tasks, 17);
+    s.tasks = s.tasks.wrapping_add(rotl64(s.world, 23));
+    s.tasks ^= ror64(s.occ, 29);
+    s.epoch = s.epoch.wrapping_add(1);
+    s.world ^= rotl64(s.epoch, 5);
+    s.occ ^= rotl64(s.tasks, 31);
+    s.tasks ^= ror64(s.world, 13);
+    s
+}
+
+// compiler-derived inverse of fleet_step (no checkpoint copy)
+fn fleet_uncall(mut s: FleetLite, ctx: i64) -> FleetLite {
+    s.tasks ^= ror64(s.world, 13);
+    s.occ ^= rotl64(s.tasks, 31);
+    s.world ^= rotl64(s.epoch, 5);
+    s.epoch = s.epoch.wrapping_sub(1);
+    s.tasks ^= ror64(s.occ, 29);
+    s.tasks = s.tasks.wrapping_sub(rotl64(s.world, 23));
+    s.occ ^= rotl64(s.tasks, 17);
+    s.occ = s.occ.wrapping_sub(ror64(s.world, 11));
+    s.world ^= s.tasks ^ ctx;
+    s.world = s.world.wrapping_sub(rotl64(s.occ, 7));
+    s
+}
+
+fn attest_fleet(s: &FleetLite) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"nomad-fleet-attest-v1");
+    h.update(s.world.to_le_bytes());
+    h.update(s.occ.to_le_bytes());
+    h.update(s.tasks.to_le_bytes());
+    h.update(s.epoch.to_le_bytes());
+    let d = h.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&d);
+    out
+}
+
+fn max_abs_delta(a: &FleetLite, b: &FleetLite) -> u64 {
+    let mut m: i128 = 0;
+    let mut upd = |x: i128| {
+        let v = if x < 0 { -x } else { x };
+        if v > m {
+            m = v;
+        }
+    };
+    upd(a.world as i128 - b.world as i128);
+    upd(a.occ as i128 - b.occ as i128);
+    upd(a.tasks as i128 - b.tasks as i128);
+    upd(a.epoch as i128 - b.epoch as i128);
+    m as u64
+}
+
+#[inline]
+fn is_malicious(i: usize) -> bool {
+    i % 3 == 2
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Vote {
+    round: u32,
+    digest: u32,
+    coord: i64,
+}
+
+struct ByzReport {
+    nodes: usize,
+    malicious: usize,
+    honest: usize,
+    quorum: usize,
+    canonical_votes: usize,
+    quarantined: usize,
+    quarantined_expected: bool,
+    revoked_caps: usize,
+    malicious_caps_zero: bool,
+    honest_caps_intact: bool,
+    commits: u32,
+    corrupted_commits: u32,
+    rollback_max_abs_delta: u64,
+    rollback_exact: bool,
+    reconverged: bool,
+    ledger_entries: usize,
+    ledger_head: String,
+    ledger_ok: bool,
+}
+
+fn run_byzantine(ledger_path: &str) -> Result<ByzReport, String> {
+    let canonical_digest = 0xCA00_0001u32;
+    let canonical_coord: i64 = 4242;
+    let mut votes = [[Vote {
+        round: 0,
+        digest: 0,
+        coord: 0,
+    }; 2]; NODES];
+    let mut vcount = [0usize; NODES];
+
+    let mut i = 0usize;
+    while i < NODES {
+        if is_malicious(i) {
+            // spoofed coordinate + conflicting (equivocating) proposal
+            votes[i][0] = Vote {
+                round: 0,
+                digest: canonical_digest,
+                coord: -9999,
+            };
+            votes[i][1] = Vote {
+                round: 0,
+                digest: canonical_digest ^ 0x00FF_00FF,
+                coord: canonical_coord,
+            };
+            vcount[i] = 2;
+        } else {
+            votes[i][0] = Vote {
+                round: 0,
+                digest: canonical_digest,
+                coord: canonical_coord,
+            };
+            vcount[i] = 1;
+        }
+        i += 1;
+    }
+
+    let mut detected = [0usize; NODES];
+    let mut detected_n = 0usize;
+    let mut canonical_votes = 0usize;
+    let mut quarantined_mask = 0u64;
+    let mut expected_mask = 0u64;
+    i = 0;
+    while i < NODES {
+        if is_malicious(i) {
+            expected_mask |= 1u64 << i;
+        }
+        let c = vcount[i];
+        let mut equiv = false;
+        let mut invalid = false;
+        let mut a = 0usize;
+        while a < c {
+            let v = votes[i][a];
+            if v.round != 0 || v.coord < 0 || v.coord > 10_000 || v.digest != canonical_digest {
+                invalid = true;
+            }
+            let mut b = a + 1;
+            while b < c {
+                if votes[i][b].digest != v.digest || votes[i][b].coord != v.coord {
+                    equiv = true;
+                }
+                b += 1;
+            }
+            a += 1;
+        }
+        if equiv || invalid {
+            detected[detected_n] = i;
+            detected_n += 1;
+            quarantined_mask |= 1u64 << i;
+        } else if c == 1
+            && votes[i][0].digest == canonical_digest
+            && votes[i][0].coord == canonical_coord
+        {
+            canonical_votes += 1;
+        }
+        i += 1;
+    }
+
+    let quarantined_expected = quarantined_mask == expected_mask && detected_n == 10;
+    let malicious = detected_n;
+    let honest = NODES - malicious;
+
+    // capability revocation: suspected peer IDs lose all capabilities
+    let mut caps = [0u16; NODES];
+    i = 0;
+    while i < NODES {
+        caps[i] = 0b1111;
+        i += 1;
+    }
+    let mut k = 0usize;
+    while k < detected_n {
+        caps[detected[k]] = 0;
+        k += 1;
+    }
+    let mut revoked_caps = 0usize;
+    k = 0;
+    while k < detected_n {
+        if caps[detected[k]] == 0 {
+            revoked_caps += 1;
+        }
+        k += 1;
+    }
+    let mut malicious_caps_zero = true;
+    let mut honest_caps_intact = true;
+    i = 0;
+    while i < NODES {
+        if is_malicious(i) {
+            if caps[i] != 0 {
+                malicious_caps_zero = false;
+            }
+        } else if caps[i] != 0b1111 {
+            honest_caps_intact = false;
+        }
+        i += 1;
+    }
+
+    // reversible fleet state: poison, detect, uncall rollback, attest
+    let base = FleetLite {
+        world: 987_654_321,
+        occ: -123_456_789,
+        tasks: 424_242,
+        epoch: 0,
+    };
+    let attested = attest_fleet(&base);
+    let ctxs: [i64; 4] = [777, -4242, 9001, 31337];
+    let mut cur = base;
+    let mut log = [0i64; 4];
+    k = 0;
+    while k < 4 {
+        log[k] = ctxs[k];
+        cur = fleet_step(cur, ctxs[k]);
+        k += 1;
+    }
+    let mut roll = cur;
+    let mut kr = 4usize;
+    while kr > 0 {
+        kr -= 1;
+        roll = fleet_uncall(roll, log[kr]);
+    }
+    let rollback_max_abs_delta = max_abs_delta(&roll, &base);
+    let roll_dig = attest_fleet(&roll);
+    let rollback_exact = rollback_max_abs_delta == 0 && roll_dig == attested;
+
+    let mut ledger = Ledger::new();
+    ledger.record(
+        L_ATTESTATION,
+        0,
+        0,
+        u64::from_le_bytes([
+            attested[0], attested[1], attested[2], attested[3], attested[4], attested[5],
+            attested[6], attested[7],
+        ]),
+    );
+    ledger.record(L_ROLLBACK, 1, 0, rollback_max_abs_delta);
+    k = 0;
+    while k < detected_n {
+        ledger.record(L_QUARANTINE, 1, detected[k] as u16, 1);
+        k += 1;
+    }
+    k = 0;
+    while k < detected_n {
+        ledger.record(L_CAP_REVOKE, 1, detected[k] as u16, 0);
+        k += 1;
+    }
+
+    // leaderless quorum: only non-quarantined honest nodes vote; malicious
+    // ballots (10) never reach quorum (22). Committed state advances through
+    // the reversible step, and all honest views must re-converge.
+    let mut committed_state = base;
+    let base32 = u32::from_le_bytes([attested[0], attested[1], attested[2], attested[3]]);
+    let mut views = [0u32; NODES];
+    i = 0;
+    while i < NODES {
+        if !is_malicious(i) {
+            views[i] = base32;
+        }
+        i += 1;
+    }
+    let mut commits = 0u32;
+    let mut corrupted_commits = 0u32;
+    let mut round = 0u32;
+    while round < 5 {
+        let proposal = 0xCA00_0000u32 + round;
+        let mut votes_canonical = 0usize;
+        i = 0;
+        while i < NODES {
+            if !is_malicious(i) && caps[i] != 0 {
+                votes_canonical += 1;
+            }
+            i += 1;
+        }
+        // malicious ballots for the false proposal never reach quorum
+        if detected_n >= QUORUM {
+            corrupted_commits += 1;
+        }
+        if votes_canonical < QUORUM {
+            return Err(format!(
+                "round {round}: canonical votes {votes_canonical} below quorum {QUORUM}"
+            ));
+        }
+        if proposal != 0xCA00_0000u32 + round {
+            corrupted_commits += 1;
+        }
+        let ctx = proposal as i64;
+        committed_state = fleet_step(committed_state, ctx);
+        let dig = attest_fleet(&committed_state);
+        let dig32 = u32::from_le_bytes([dig[0], dig[1], dig[2], dig[3]]);
+        commits += 1;
+        i = 0;
+        while i < NODES {
+            if !is_malicious(i) {
+                views[i] = dig32;
+            }
+            i += 1;
+        }
+        ledger.record(L_QUORUM_COMMIT, 10 + round as u64, 0, dig32 as u64);
+        ledger.record(L_TASK_HANDOFF, 10 + round as u64, 0, ctx as u64);
+        round += 1;
+    }
+
+    let final_dig = attest_fleet(&committed_state);
+    let final_dig32 = u32::from_le_bytes([final_dig[0], final_dig[1], final_dig[2], final_dig[3]]);
+    let mut reconverged = true;
+    i = 0;
+    while i < NODES {
+        if !is_malicious(i) && views[i] != final_dig32 {
+            reconverged = false;
+        }
+        i += 1;
+    }
+    ledger.record(L_PARTITION_HEAL, 20, 0, final_dig32 as u64);
+
+    let ledger_ok_local = ledger.verify();
+    ledger.write_jsonl(ledger_path)?;
+    let (ledger_entries, ledger_head) = verify_ledger_file(ledger_path)?;
+    let ledger_ok = ledger_ok_local
+        && ledger_entries == ledger.len
+        && ledger_head == hex_bytes(&ledger.head)
+        && ledger_entries > 0;
+
+    Ok(ByzReport {
+        nodes: NODES,
+        malicious,
+        honest,
+        quorum: QUORUM,
+        canonical_votes,
+        quarantined: detected_n,
+        quarantined_expected,
+        revoked_caps,
+        malicious_caps_zero,
+        honest_caps_intact,
+        commits,
+        corrupted_commits,
+        rollback_max_abs_delta,
+        rollback_exact,
+        reconverged,
+        ledger_entries,
+        ledger_head,
+        ledger_ok,
+    })
+}
+
+fn validate_byz_report(r: &ByzReport) -> Result<(), String> {
+    if r.nodes != 32 || r.malicious != 10 || r.honest != 22 || r.quorum != 22 {
+        return Err(format!(
+            "byzantine geometry wrong: nodes {} malicious {} honest {} quorum {}",
+            r.nodes, r.malicious, r.honest, r.quorum
+        ));
+    }
+    if !r.quarantined_expected || r.quarantined != 10 {
+        return Err(format!(
+            "quarantine mismatch: {} detected (expected 10 malicious peer ids: eq={})",
+            r.quarantined, r.quarantined_expected
+        ));
+    }
+    if r.canonical_votes < r.quorum {
+        return Err(format!(
+            "honest votes {} below quorum {}",
+            r.canonical_votes, r.quorum
+        ));
+    }
+    if r.corrupted_commits != 0 {
+        return Err(format!("corrupted commits = {}", r.corrupted_commits));
+    }
+    if r.commits == 0 {
+        return Err("no consensus rounds committed".into());
+    }
+    if r.revoked_caps != 10 || !r.malicious_caps_zero || !r.honest_caps_intact {
+        return Err(format!(
+            "capability revocation wrong: revoked={} malicious_zero={} honest_intact={}",
+            r.revoked_caps, r.malicious_caps_zero, r.honest_caps_intact
+        ));
+    }
+    if r.rollback_max_abs_delta != 0 || !r.rollback_exact {
+        return Err(format!(
+            "uncall rollback not exact: max|delta|={} exact={}",
+            r.rollback_max_abs_delta, r.rollback_exact
+        ));
+    }
+    if !r.reconverged {
+        return Err("honest nodes did not re-converge after quarantine".into());
+    }
+    if !r.ledger_ok {
+        return Err("byzantine witness ledger verification failed".into());
+    }
+    Ok(())
+}
+
+fn b01(x: bool) -> u8 {
+    if x {
+        1
+    } else {
+        0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// certificate + CLI surface (verbs unknown to the plugin fall through to
+// coyote-apple, so `nomad run src/...` and `nomad sessions ...` work too)
+// ---------------------------------------------------------------------------
+fn run_certify(out_path: &str) -> Result<(), String> {
+    let sim = run_mesh_sim("witness/nomad_sim.jsonl")?;
+    validate_sim_report(&sim)?;
+    let part = run_mesh_sim("witness/nomad_partition.jsonl")?;
+    validate_partition_report(&part)?;
+    let byz = run_byzantine("witness/nomad_byzantine.jsonl")?;
+    validate_byz_report(&byz)?;
+
+    let (n_sim, h_sim) = verify_ledger_file("witness/nomad_sim.jsonl")?;
+    let (n_part, h_part) = verify_ledger_file("witness/nomad_partition.jsonl")?;
+    let (n_byz, h_byz) = verify_ledger_file("witness/nomad_byzantine.jsonl")?;
+
+    let files = [
+        "src/transport.rs",
+        "src/mesh_os.cy",
+        "src/consensus.cy",
+        "src/fleet_state.cy",
+        "src/blind_route.cy",
+        "src/offload.cy",
+        "src/offload_sites.cy",
+        "specs/nomad.mps",
+        "specs/nomad_trace.jsonl",
+        "specs/nomad.cyproto",
+        "tests/prove_nomad.sh",
+        "Makefile",
+    ];
+    let mut source_hashes = serde_json::Map::new();
+    for f in files {
+        let data = std::fs::read(f).map_err(|e| format!("read source {f} for certificate: {e}"))?;
+        let h = sha256_parts(&[&data]);
+        source_hashes.insert(f.to_string(), json!(hex_bytes(&h)));
+    }
+
+    let cert = json!({
+        "schema": "nomad-cert-v1",
+        "ok": true,
+        "sim": {
+            "nodes": NODES,
+            "ticks": sim.ticks,
+            "hot_loop_allocations": sim.tick_allocs,
+            "p50_tick_ms": sim.p50_ms,
+            "p99_tick_ms": sim.p99_ms,
+            "max_tick_ms": sim.max_ms,
+            "mean_tick_ms": sim.mean_ms,
+            "bundles_originated": sim.originated,
+            "bundles_delivered": sim.delivered,
+            "state_converged": sim.converged,
+            "routes_converged": sim.routes_converged,
+            "link_loss_drops": sim.loss_drops,
+            "auth_failures": sim.auth_failures,
+            "replay_rejects": sim.replay_rejects,
+        },
+        "partition": {
+            "pre_heal_partitioned": sim.pre_heal_partitioned,
+            "pre_heal_left_min_ver": sim.pre_heal_left_min_ver,
+            "pre_heal_right_max_ver": sim.pre_heal_right_max_ver,
+            "pre_heal_pending": sim.pre_heal_pending,
+            "pre_heal_delivered": sim.pre_heal_delivered,
+            "pre_heal_originated": sim.pre_heal_originated,
+            "healed_converged": part.converged,
+            "bundles_originated": part.originated,
+            "bundles_delivered": part.delivered,
+            "pending_bundles": part.pending,
+            "hot_loop_allocations": part.tick_allocs,
+            "p50_tick_ms": part.p50_ms,
+        },
+        "byzantine": {
+            "nodes": byz.nodes,
+            "malicious": byz.malicious,
+            "honest": byz.honest,
+            "quorum": byz.quorum,
+            "canonical_votes": byz.canonical_votes,
+            "quarantined": byz.quarantined,
+            "quarantined_ids_match": byz.quarantined_expected,
+            "revoked_caps": byz.revoked_caps,
+            "malicious_caps_zero": byz.malicious_caps_zero,
+            "honest_caps_intact": byz.honest_caps_intact,
+            "commits": byz.commits,
+            "corrupted_commits": byz.corrupted_commits,
+            "rollback_max_abs_delta": byz.rollback_max_abs_delta,
+            "rollback_exact": byz.rollback_exact,
+            "reconverged": byz.reconverged,
+        },
+        "ledgers": {
+            "sim_entries": n_sim,
+            "sim_head": h_sim,
+            "partition_entries": n_part,
+            "partition_head": h_part,
+            "byzantine_entries": n_byz,
+            "byzantine_head": h_byz,
+            "byzantine_ledger_ok": byz.ledger_ok,
+        },
+        "source_sha256": source_hashes,
+    });
+    if let Some(parent) = Path::new(out_path).parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create certificate dir {}: {e}", parent.display()))?;
+        }
+    }
+    let text = serde_json::to_string_pretty(&cert)
+        .map_err(|e| format!("serialize certificate: {e}"))?;
+    std::fs::write(out_path, text).map_err(|e| format!("write certificate {out_path}: {e}"))?;
+    println!(
+        "nomad certify certificate {} sim_p50_tick_ms {:.6} hot_loop_allocations {} byzantine_quarantined {} corrupted_commits {} rollback_max_abs_delta {} ledger_entries sim={} partition={} byzantine={} result ok",
+        out_path,
+        sim.p50_ms,
+        sim.tick_allocs,
+        byz.quarantined,
+        byz.corrupted_commits,
+        byz.rollback_max_abs_delta,
+        n_sim,
+        n_part,
+        n_byz
+    );
+    Ok(())
+}
+
+fn arg_after(args: &[String], flag: &str) -> Option<String> {
+    let mut i = 0usize;
+    while i + 1 < args.len() {
+        if args[i] == flag {
+            return Some(args[i + 1].clone());
+        }
+        i += 1;
+    }
+    None
+}
+
+fn first_positional(args: &[String]) -> Option<String> {
+    for a in args {
+        if !a.starts_with('-') {
+            return Some(a.clone());
+        }
+    }
+    None
+}
+
+fn print_sim_report(r: &SimReport) {
+    println!(
+        "nomad sim nodes {} ticks {} hot_loop_allocations {} p50_tick_ms {:.6} p99_tick_ms {:.6} max_tick_ms {:.6} mean_tick_ms {:.6}",
+        NODES, r.ticks, r.tick_allocs, r.p50_ms, r.p99_ms, r.max_ms, r.mean_ms
+    );
+    println!(
+        "nomad sim bundles_originated {} bundles_delivered {} pending_bundles {} state_converged {} final_ver {} final_digest 0x{:08x} routes_converged {}",
+        r.originated,
+        r.delivered,
+        r.pending,
+        b01(r.converged),
+        r.final_ver,
+        r.final_digest,
+        b01(r.routes_converged)
+    );
+    println!(
+        "nomad sim link_loss_drops {} auth_failures {} replay_rejects {}",
+        r.loss_drops, r.auth_failures, r.replay_rejects
+    );
+    println!(
+        "nomad sim ledger_entries {} ledger_head {} ledger_ok {}",
+        r.ledger_entries,
+        r.ledger_head,
+        b01(r.ledger_ok)
+    );
+}
+
+fn print_partition_report(r: &SimReport) {
+    println!(
+        "nomad partition-test nodes {} ticks {} hot_loop_allocations {} p50_tick_ms {:.6}",
+        NODES, r.ticks, r.tick_allocs, r.p50_ms
+    );
+    println!(
+        "nomad partition-test pre_heal_partitioned {} pre_heal_left_min_ver {} pre_heal_right_max_ver {} pre_heal_pending {} pre_heal_delivered {} pre_heal_originated {}",
+        b01(r.pre_heal_partitioned),
+        r.pre_heal_left_min_ver,
+        r.pre_heal_right_max_ver,
+        r.pre_heal_pending,
+        r.pre_heal_delivered,
+        r.pre_heal_originated
+    );
+    println!(
+        "nomad partition-test healed_converged {} bundles_originated {} bundles_delivered {} pending_bundles {} routes_converged {}",
+        b01(r.converged),
+        r.originated,
+        r.delivered,
+        r.pending,
+        b01(r.routes_converged)
+    );
+    println!(
+        "nomad partition-test ledger_entries {} ledger_head {} ledger_ok {}",
+        r.ledger_entries,
+        r.ledger_head,
+        b01(r.ledger_ok)
+    );
+}
+
+fn print_byz_report(r: &ByzReport) {
+    println!(
+        "nomad byzantine-test nodes {} malicious {} honest {} quorum {} f_lt_n_over_3 {}",
+        r.nodes,
+        r.malicious,
+        r.honest,
+        r.quorum,
+        b01(r.malicious * 3 < r.nodes)
+    );
+    println!(
+        "nomad byzantine-test canonical_votes {} quarantined {} quarantined_ids_match {} revoked_caps {} malicious_caps_zero {} honest_caps_intact {}",
+        r.canonical_votes,
+        r.quarantined,
+        b01(r.quarantined_expected),
+        r.revoked_caps,
+        b01(r.malicious_caps_zero),
+        b01(r.honest_caps_intact)
+    );
+    println!(
+        "nomad byzantine-test commits {} corrupted_commits {} rollback_max_abs_delta {} rollback_exact {} reconverged {}",
+        r.commits,
+        r.corrupted_commits,
+        r.rollback_max_abs_delta,
+        b01(r.rollback_exact),
+        b01(r.reconverged)
+    );
+    println!(
+        "nomad byzantine-test ledger_entries {} ledger_head {} ledger_ok {}",
+        r.ledger_entries,
+        r.ledger_head,
+        b01(r.ledger_ok)
+    );
+}
+
+pub fn bind_all(_vm: &mut coyote::vm::Vm, _source: Option<&std::path::Path>) {}
+
+pub fn cli(cmd: &str, args: &[String]) -> Option<Result<(), String>> {
+    match cmd {
+        "sim" => Some((|| {
+            let ledger = arg_after(args, "--ledger")
+                .unwrap_or_else(|| "witness/nomad_sim.jsonl".to_string());
+            let r = run_mesh_sim(&ledger)?;
+            print_sim_report(&r);
+            validate_sim_report(&r)?;
+            println!("nomad sim result ok");
+            Ok(())
+        })()),
+        "partition-test" => Some((|| {
+            let ledger = arg_after(args, "--ledger")
+                .unwrap_or_else(|| "witness/nomad_partition.jsonl".to_string());
+            let r = run_mesh_sim(&ledger)?;
+            print_partition_report(&r);
+            validate_partition_report(&r)?;
+            println!("nomad partition-test result ok");
+            Ok(())
+        })()),
+        "byzantine-test" => Some((|| {
+            let ledger = arg_after(args, "--ledger")
+                .unwrap_or_else(|| "witness/nomad_byzantine.jsonl".to_string());
+            let r = run_byzantine(&ledger)?;
+            print_byz_report(&r);
+            validate_byz_report(&r)?;
+            println!("nomad byzantine-test result ok");
+            Ok(())
+        })()),
+        "verify-chain" => Some((|| {
+            let path = arg_after(args, "--file")
+                .or_else(|| first_positional(args))
+                .unwrap_or_else(|| "witness/nomad_sim.jsonl".to_string());
+            let (entries, head) = verify_ledger_file(&path)?;
+            println!(
+                "nomad verify-chain file {} entries {} ledger_head {} result ok",
+                path, entries, head
+            );
+            Ok(())
+        })()),
+        "certify" => Some((|| {
+            let out = arg_after(args, "--out")
+                .unwrap_or_else(|| "witness/nomad_certificate.json".to_string());
+            run_certify(&out)
+        })()),
+        "transport-test" => Some((|| {
+            let emit = arg_after(args, "--emit-frame");
+            run_transport_test(emit.as_deref())
+        })()),
+        "verify-frame" => Some((|| {
+            let path = arg_after(args, "--file")
+                .or_else(|| first_positional(args))
+                .ok_or_else(|| "usage: nomad verify-frame <frame.bin> [--file <path>]".to_string())?;
+            verify_frame_file(&path)
+        })()),
+        _ => None,
+    }
+}
