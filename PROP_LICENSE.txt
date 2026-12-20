@@ -16,6 +16,6 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
 TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-The software is a research prototype. It is not certified for safety-
-critical, weapons, or aviation use. Simulation results do not
-constitute a guarantee of field performance on real radios or vehicles.
+This software is not certified for safety-critical, weapons, or aviation
+use. Verify behavior on your own links and vehicles before operational
+use.

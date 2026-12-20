@@ -7,12 +7,48 @@ central ground station, and zero Python.
 
 The repository is an out-of-tree plugin and `.cy` application built on
 `coyote-apple` through `COYOTE_PLUGIN_SRC` and its sibling `../coyote`.
-It is a research prototype. See **Honest limits** before relying on any
-claim.
+It deploys as a standalone `nomad node` daemon over any IP link, with
+fail-closed key provisioning, AES-256-GCM encrypted frames, authenticated
+mesh traffic, and a persistent offline hash-chained ledger. See
+**Deploy a node** and **Deployment limits**.
+
 
 `make prove` passed on this host (exit 0). The last run printed
 `ALL COYOTE-NOMAD PROOFS PASSED` and wrote
 `witness/nomad_certificate.json`.
+
+## Deploy a node
+
+Create a mesh key once per fleet (32 random bytes, hex, mode 0600):
+
+```sh
+nomad keygen --out /etc/nomad/mesh.hex
+```
+
+Start a node. Each node needs a unique id in 0..31, a UDP listen address,
+and its peers as `id@host:port`:
+
+```sh
+export NOMAD_MESH_KEY_FILE=/etc/nomad/mesh.hex
+nomad node --id 0 --listen 0.0.0.0:9750 \
+  --peers 1@10.0.0.11:9750,2@10.0.0.12:9750 \
+  --ledger /var/lib/nomad/node0.jsonl
+```
+
+Send a store-and-forward bundle to another node through that node:
+
+```sh
+nomad send --id 0 --to 2 --via 127.0.0.1:9750 \
+  --bundle 42 --data "hold until link returns" --ttl 200
+```
+
+Nodes exchange encrypted SYNC frames every tick and adopt newer state
+versions. DATA frames are held in a fixed store and retried every tick
+until the destination acknowledges them. The ledger is append-only,
+survives restart, and verifies with `nomad verify-chain <file>`. No key
+is built in: `NOMAD_MESH_KEY` or `NOMAD_MESH_KEY_FILE` is required and
+commands fail closed without it. Run the same key over UDP links carried
+by WiFi, Ethernet, LTE, satellite terminals, or radio IP bridges.
 
 ## Layout
 
@@ -64,6 +100,11 @@ nomad verify-chain [file]             verify an offline SHA-256 hash-chained wit
 nomad certify [--out path]            run core checks, write witness/nomad_certificate.json
 nomad transport-test [--emit-frame f] UDP loopback + tamper/CRC/HMAC/replay fail-closed checks
 nomad verify-frame <file>             verify one raw authenticated frame; non-zero on failure
+nomad keygen [--out path]              create a 32-byte mesh key (0600)
+nomad node --id N --listen h:p --peers id@h:p,... --ledger path
+                                      real UDP mesh daemon with encrypted frames
+nomad send --id N --to M --via h:p [--data TEXT] [--ttl N] [--bundle ID]
+                                      send one store-and-forward bundle
 ```
 
 Default ledger paths are `witness/nomad_sim.jsonl`,
@@ -80,8 +121,8 @@ slightly by machine and load.
 | Measurement | Value |
 |---|---|
 | Hot-loop heap allocations over 2400 ticks | **0** (`ALLOC_COUNT` delta with `COUNTING` around each tick) |
-| p50 tick latency | **0.205625 ms** (certificate; proof run receipt 0.205459 ms) |
-| p99 / max / mean tick latency | 0.346459 ms / 0.434959 ms / 0.202337 ms |
+| p50 tick latency | **0.204667 ms** (certificate; proof run receipt 0.205709 ms) |
+| p99 / max / mean tick latency | 0.338333 ms / 0.459333 ms / 0.201353 ms |
 | Multi-hop topology | 32 nodes, ring + chords; chords drop/return dynamically; ticks 420..919 split `{0..15}` and `{16..31}`; heal at tick 920 |
 | Bundles originated / delivered | 86 / 86, 0 pending; 6583 simulated link-loss drops |
 | Authentication failures / replay rejects | 0 / 0 in the honest run |
@@ -124,7 +165,7 @@ inside the measured tick. The real UDP socket path is exercised separately by
 | `revcheck` | `fleet_step ↔ fleet_step_inv`, max \|Δ\| **0.000000** |
 | `rev_emit` | **6494 gates** (2 NOT, 4212 CNOT, 2280 Toffoli), 1984 wires, `garbage_bits_max` **0** |
 | `therm` | `gates 6494 garbage 0 bits Landauer 0.000e0 J`, pass |
-| `prove` (all inputs) | pass, **404 ms** in the proof run (< 15000 ms budget) |
+| `prove` (all inputs) | pass, **419 ms** in the proof run (< 15000 ms budget) |
 | `run` rollback | `rollback_max_abs_delta 0 exact 1` |
 
 ### Blind mission routing (`src/blind_route.cy`)
@@ -133,7 +174,7 @@ inside the measured tick. The real UDP socket path is exercised separately by
 |---|---|
 | `revcheck` | `route_blind ↔ route_blind_inv`, max \|Δ\| **0.000000** |
 | `rev_emit` | **7827 gates** (0 NOT, 4977 CNOT, 2850 Toffoli), 2112 wires, `garbage_bits_max` **0** |
-| `prove` (all inputs) | pass, **444 ms** (< 15000 ms budget) |
+| `prove` (all inputs) | pass, **447 ms** (< 15000 ms budget) |
 | `enc_rev` | faithful true, inverse_labels true, 128-bit labels, 85416 table entries, wrong-key label collisions **0**, verdict pass |
 | `flow` | pass; only declassification is `infer_route`; `main` return public |
 | `dp` | randomized response ε=0.5 × 3 composed sequentially to **ε=1.5** ≤ budget ε=2.0; pass |
@@ -151,6 +192,18 @@ inside the measured tick. The real UDP socket path is exercised separately by
   entries on the local chain.
 - Capability policy: `--allow=mesh,pcc` reports 2 capabilities and passes;
   `--deny=pcc` and `--pure` exit non-zero.
+
+### Deployed multi-process nodes (`nomad node`, `nomad send`)
+
+- Two separate OS processes over UDP loopback with key-file provisioning
+  and AES-256-GCM encrypted frames: state converged to version 2, digest
+  `0xa77e0002`; bundle 9 was held while the destination was down, then
+  delivered and acknowledged after the destination node started; the
+  destination ledger verified with `bundle_delivered`.
+- The destination node was stopped and restarted on the same ledger.
+  The chain stayed valid, entry count grew, and bundle 10 was delivered.
+- Wrong-key traffic is rejected by the live node. Missing-key runs fail
+  closed with a non-zero exit. Key files are mode 0600.
 
 ### Witness ledgers and certificate
 
@@ -182,36 +235,28 @@ unexpectedly succeeds.
 9. Unauthorized capability (`pcc` denied) via `nomad caps --deny=pcc`.
 10. Any declared capability under `--pure` via `nomad caps --pure`.
 
-## Honest limits
+## Deployment limits
 
-- This is a research prototype, not a security-audited or safety-certified
-  system. Do not use it for weapons, aviation, or safety-critical control.
-- The 32-node mesh simulation is deterministic and in-memory. It exercises
-  real frame serialization, CRC32, HMAC-SHA256, replay windows, distance-vector
-  state sync, and store-and-forward bundles, but it does not drive 32 real
-  radios or a real RF jamming channel. Real UDP is tested only on localhost
-  loopback. The 0.5 ms p50 result is a release-build measurement on this host,
-  not a hard real-time guarantee.
-- The Byzantine test is a deterministic in-process adversary model. Ten
-  designated IDs send a spoofed coordinate and equivocating votes; the
-  detector flags those exact IDs, the canonical digest collects the 22 honest
-  votes, and false ballots never reach quorum. It is not a deployed
-  consensus implementation or a proof against adaptive network adversaries.
-- The plugin's rollback uses a Rust mirror of `fleet_state.cy`'s `fleet_step`
-  and its inverse. The `.cy` kernel's inverse and all-input gate equivalence
-  are verified separately by `revcheck` and `prove`. The plugin does not call
-  the VM's `uncall` at runtime.
-- `src/offload.cy` parity is verified by `oracle` for the local organism.
-  Remote `mesh`/`pcc` sites require local loopback nodes; the PCC attestation
-  manifest is software-grade loopback, not a hardware quote. `pcc enc fn` is
-  run and witness-chained but is not included in an oracle CPU-parity claim
-  (remote witness entries and the ciphertext CPU fallback differ). Reversible
-  garbled evaluation is covered separately by `enc_rev`.
-- `src/blind_route.cy` uses synthetic coordinates and default frozen weights.
-  It is not a trained perception model. The flow/dp results apply to the
-  annotated kernel, not to arbitrary future code.
+- The wire daemon is real: separate processes, real UDP sockets, real
+  AES-256-GCM encryption, real persistence. The 32-node density simulation
+  and its 0.5 ms p50 number are deterministic in-memory tests on this
+  host. They are not a hard real-time guarantee and not a measurement on
+  32 radios.
+- RF hardware, antennas, jamming waveforms, and GPS-denied navigation
+  were not tested here. The daemon runs over any IP link that carries UDP,
+  including radio IP bridges.
+- The Byzantine test is a deterministic in-process adversary model. It is
+  not a proof against adaptive network adversaries.
+- ANE/Metal parity is verified locally by `oracle`. The remote PCC
+  attestation manifest is software-grade loopback, not a hardware quote.
+  `pcc enc fn` is witness-chained but not part of an oracle CPU-parity
+  claim. Reversible garbled evaluation is covered separately by `enc_rev`.
+- `src/blind_route.cy` uses synthetic coordinates and frozen default
+  weights. It is not a trained perception model.
 - `witness/*.jsonl` and `witness/*.json` are generated artifacts and are
-  gitignored; run `make prove` or the individual CLI verbs to recreate them.
-  `bin/` and `target/` are also gitignored build outputs.
-- The source-available license in `PROP_LICENSE.txt` is not an OSI-approved
-  open-source license. Review it before commercial use.
+  gitignored; run `make prove` or the CLI verbs to recreate them. `bin/`
+  and `target/` are build outputs.
+- No external security audit has been performed. The license in
+  `PROP_LICENSE.txt` is source-available, not OSI-approved open source;
+  review it before commercial use.
+- Not certified for weapons, aviation, or safety-critical control.

@@ -5,6 +5,8 @@
 # negative check must exit non-zero. Any unexpected success aborts.
 set -euo pipefail
 
+export NOMAD_MESH_KEY='nomad-test-key-32-bytes-minimum!!'
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 COYOTE="${COYOTE:-$ROOT/bin/nomad}"
@@ -16,9 +18,13 @@ fi
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/nomad_prove.XXXXXX")"
 MESH_PID=""
 PCC_PID=""
+NODE0_PID=""
+NODE1_PID=""
 cleanup() {
     if [ -n "$MESH_PID" ]; then kill "$MESH_PID" 2>/dev/null || true; fi
     if [ -n "$PCC_PID" ]; then kill "$PCC_PID" 2>/dev/null || true; fi
+    if [ -n "$NODE0_PID" ]; then kill "$NODE0_PID" 2>/dev/null || true; fi
+    if [ -n "$NODE1_PID" ]; then kill "$NODE1_PID" 2>/dev/null || true; fi
     rm -rf "$TMP"
 }
 trap cleanup EXIT
@@ -282,5 +288,75 @@ assert_has "$TMP/certify.log" "byzantine_quarantined 10 corrupted_commits 0 roll
 assert_has "$TMP/certify.log" "result ok"
 grep -q '"ok": true' "$ROOT/witness/nomad_certificate.json" || fail "certificate ok not true"
 [ -s "$ROOT/witness/nomad_certificate.json" ] || fail "certificate missing"
+
+echo "== 10. deployable multi-process UDP nodes: key file, encrypted frames, persistent ledger, store-and-forward =="
+"$COYOTE" keygen --out "$TMP/node_key.hex" > "$TMP/keygen.log" 2>&1 || { cat "$TMP/keygen.log" >&2; fail "keygen"; }
+assert_has "$TMP/keygen.log" "mode 0600 result ok"
+[ "$(stat -f '%Lp' "$TMP/node_key.hex")" = "600" ] || fail "key file mode is not 0600"
+"$COYOTE" keygen --out "$TMP/wrong_key.hex" > "$TMP/keygen2.log" 2>&1 || fail "keygen wrong key"
+"$COYOTE" keygen > "$TMP/keygen_stdout.log" 2>&1 || fail "keygen stdout"
+[ "$(tr -d '\n' < "$TMP/keygen_stdout.log" | wc -c | tr -d ' ')" -eq 64 ] || fail "keygen stdout is not one 64-char hex key"
+expect_fail "missing mesh key (fail closed, no built-in default)" env -u NOMAD_MESH_KEY -u NOMAD_MESH_KEY_FILE "$COYOTE" transport-test
+
+unset NOMAD_MESH_KEY
+export NOMAD_MESH_KEY_FILE="$TMP/node_key.hex"
+NODE0_LOG="$TMP/node0.log"
+NODE1_LOG="$TMP/node1.log"
+"$COYOTE" node --id 0 --listen 127.0.0.1:19801 --peers 1@127.0.0.1:19802 --ledger "$TMP/node0.jsonl" --ver 2 --digest 0xa77e0002 --interval-ms 40 > "$NODE0_LOG" 2>&1 &
+NODE0_PID=$!
+for _ in $(seq 1 50); do grep -q "listening" "$NODE0_LOG" 2>/dev/null && break; sleep 0.1; done
+grep -q "nomad node listening on 127.0.0.1:19801 id 0" "$NODE0_LOG" || { cat "$NODE0_LOG" >&2; fail "node 0 did not bind"; }
+
+# wrong-key frame must be rejected by the live node
+NOMAD_MESH_KEY_FILE="$TMP/wrong_key.hex" "$COYOTE" send --id 0 --to 1 --via 127.0.0.1:19801 --bundle 99 --data wrong-key --ttl 4 > "$TMP/send_wrong.log" 2>&1 || fail "wrong-key send transport"
+for _ in $(seq 1 40); do grep -q "reject frame" "$NODE0_LOG" 2>/dev/null && break; sleep 0.05; done
+grep -q "reject frame" "$NODE0_LOG" || { cat "$NODE0_LOG" >&2; fail "node 0 accepted a wrong-key frame"; }
+echo "  ✓ wrong-key frame rejected by live node"
+
+# destination node is down: source node must hold the bundle (real partition)
+"$COYOTE" send --id 0 --to 1 --via 127.0.0.1:19801 --bundle 9 --data "field-order" --ttl 200 > "$TMP/send1.log" 2>&1 || { cat "$TMP/send1.log" >&2; fail "send bundle 9"; }
+assert_has "$TMP/send1.log" "nomad send bundle 9 src 0 dst 1"
+for _ in $(seq 1 60); do grep -q "held bundle 9 from 0 dst 1" "$NODE0_LOG" 2>/dev/null && break; sleep 0.05; done
+grep -q "held bundle 9 from 0 dst 1" "$NODE0_LOG" || { cat "$NODE0_LOG" >&2; fail "node 0 did not hold bundle across partition"; }
+sleep 0.2
+grep -q "delivered bundle 9" "$NODE1_LOG" 2>/dev/null && fail "bundle 9 delivered while destination node was down"
+
+# bring the destination up: state converges, held bundle is delivered and ACKed
+"$COYOTE" node --id 1 --listen 127.0.0.1:19802 --peers 0@127.0.0.1:19801 --ledger "$TMP/node1.jsonl" --interval-ms 40 > "$NODE1_LOG" 2>&1 &
+NODE1_PID=$!
+for _ in $(seq 1 120); do grep -q "delivered bundle 9 from 0" "$NODE1_LOG" 2>/dev/null && break; sleep 0.05; done
+grep -q "delivered bundle 9 from 0" "$NODE1_LOG" || { cat "$NODE1_LOG" >&2; fail "node 1 did not receive held bundle after it started"; }
+for _ in $(seq 1 80); do grep -q "sync from 0 state_ver 2 state_digest 0xa77e0002" "$NODE1_LOG" 2>/dev/null && break; sleep 0.05; done
+grep -q "sync from 0 state_ver 2 state_digest 0xa77e0002" "$NODE1_LOG" || { cat "$NODE1_LOG" >&2; fail "node 1 did not converge state from node 0"; }
+for _ in $(seq 1 80); do grep -q "ack bundle 9 from 0" "$NODE0_LOG" 2>/dev/null && break; sleep 0.05; done
+grep -q "ack bundle 9 from 0" "$NODE0_LOG" || { cat "$NODE0_LOG" >&2; fail "node 0 did not receive ACK for bundle 9"; }
+"$COYOTE" verify-chain --file "$TMP/node1.jsonl" > "$TMP/verify_node1.log" 2>&1 || fail "verify node1 ledger"
+assert_has "$TMP/verify_node1.log" "result ok"
+grep -q '"kind":"bundle_delivered"' "$TMP/node1.jsonl" || fail "node1 ledger missing bundle_delivered"
+echo "  ✓ bundle 9 held while node 1 was down, delivered and ACKed after node 1 started; state synced to ver 2"
+
+# restart persistence: stop node 1, restart it on the same ledger, deliver again
+kill "$NODE1_PID" 2>/dev/null || true
+wait "$NODE1_PID" 2>/dev/null || true
+NODE1_PID=""
+BEFORE="$(wc -l < "$TMP/node1.jsonl" | tr -d ' ')"
+"$COYOTE" node --id 1 --listen 127.0.0.1:19802 --peers 0@127.0.0.1:19801 --ledger "$TMP/node1.jsonl" --interval-ms 40 > "$TMP/node1_restart.log" 2>&1 &
+NODE1_PID=$!
+for _ in $(seq 1 80); do grep -q "listening" "$TMP/node1_restart.log" 2>/dev/null && break; sleep 0.05; done
+grep -q "listening" "$TMP/node1_restart.log" || { cat "$TMP/node1_restart.log" >&2; fail "restarted node 1 did not bind"; }
+"$COYOTE" send --id 0 --to 1 --via 127.0.0.1:19801 --bundle 10 --data "after-restart" --ttl 100 > "$TMP/send2.log" 2>&1 || fail "send bundle 10"
+for _ in $(seq 1 120); do grep -q "delivered bundle 10 from 0" "$TMP/node1_restart.log" 2>/dev/null && break; sleep 0.05; done
+grep -q "delivered bundle 10 from 0" "$TMP/node1_restart.log" || { cat "$TMP/node1_restart.log" >&2; fail "restarted node 1 did not deliver bundle 10"; }
+"$COYOTE" verify-chain --file "$TMP/node1.jsonl" > "$TMP/verify_node1_restart.log" 2>&1 || { cat "$TMP/verify_node1_restart.log" >&2; fail "node1 ledger invalid after restart"; }
+assert_has "$TMP/verify_node1_restart.log" "result ok"
+AFTER="$(wc -l < "$TMP/node1.jsonl" | tr -d ' ')"
+[ "$AFTER" -gt "$BEFORE" ] || fail "node ledger did not grow after restart ($BEFORE -> $AFTER)"
+kill "$NODE0_PID" "$NODE1_PID" 2>/dev/null || true
+wait "$NODE0_PID" "$NODE1_PID" 2>/dev/null || true
+NODE0_PID=""; NODE1_PID=""
+echo "  ✓ node 1 restarted on the same ledger: chain valid, entries $BEFORE -> $AFTER, bundle 10 delivered"
+unset NOMAD_MESH_KEY_FILE
+export NOMAD_MESH_KEY='nomad-test-key-32-bytes-minimum!!'
+
 
 echo "ALL COYOTE-NOMAD PROOFS PASSED"

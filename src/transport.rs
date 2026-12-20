@@ -37,19 +37,71 @@ const MAX_FRAME: usize = FRAME_HEADER + MAX_PAYLOAD + FRAME_TRAILER;
 const KIND_SYNC: u8 = 1;
 const KIND_DATA: u8 = 2;
 
-fn default_key() -> [u8; 32] {
-    if let Ok(s) = std::env::var("NOMAD_MESH_KEY") {
-        let b = s.as_bytes();
-        if b.len() >= 32 {
-            let mut k = [0u8; 32];
-            k.copy_from_slice(&b[..32]);
-            return k;
+fn parse_key_material(raw: &str) -> Result<[u8; 32], String> {
+    let t = raw.trim();
+    if t.len() == 64 {
+        if let Some(k) = parse_hex32(t) {
+            return Ok(k);
         }
     }
-    let b = b"coyote-nomad-mesh-key-0123456789";
+    let b = t.as_bytes();
+    if b.len() >= 32 {
+        let mut k = [0u8; 32];
+        k.copy_from_slice(&b[..32]);
+        return Ok(k);
+    }
+    Err("mesh key must be 64 hex chars or at least 32 raw bytes".into())
+}
+
+// Fail closed: deployment keys come only from the environment or a key file.
+// There is no built-in default key.
+fn load_key() -> Result<[u8; 32], String> {
+    if let Ok(s) = std::env::var("NOMAD_MESH_KEY") {
+        if !s.trim().is_empty() {
+            return parse_key_material(&s).map_err(|e| format!("NOMAD_MESH_KEY: {e}"));
+        }
+    }
+    if let Ok(path) = std::env::var("NOMAD_MESH_KEY_FILE") {
+        if !path.trim().is_empty() {
+            let raw = std::fs::read_to_string(path.trim())
+                .map_err(|e| format!("read NOMAD_MESH_KEY_FILE {}: {e}", path.trim()))?;
+            return parse_key_material(&raw)
+                .map_err(|e| format!("NOMAD_MESH_KEY_FILE {}: {e}", path.trim()));
+        }
+    }
+    Err("no mesh key: set NOMAD_MESH_KEY or NOMAD_MESH_KEY_FILE (create one with `nomad keygen --out key.hex`)".into())
+}
+
+fn run_keygen(out: Option<&str>) -> Result<(), String> {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::OpenOptionsExt;
     let mut k = [0u8; 32];
-    k.copy_from_slice(&b[..32]);
-    k
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut k))
+        .map_err(|e| format!("read /dev/urandom: {e}"))?;
+    let hex = hex_bytes(&k);
+    match out {
+        Some(path) => {
+            if let Some(parent) = Path::new(path).parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("create key dir: {e}"))?;
+                }
+            }
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(path)
+                .map_err(|e| format!("write key {path}: {e}"))?;
+            writeln!(f, "{hex}").map_err(|e| format!("write key {path}: {e}"))?;
+            f.sync_all().map_err(|e| format!("sync key {path}: {e}"))?;
+            println!("nomad keygen wrote {path} bytes 32 mode 0600 result ok");
+        }
+        None => println!("{hex}"),
+    }
+    Ok(())
 }
 
 fn sha256_parts(parts: &[&[u8]]) -> [u8; 32] {
@@ -283,6 +335,8 @@ const L_ROLLBACK: u8 = 5;
 const L_TASK_HANDOFF: u8 = 6;
 const L_QUORUM_COMMIT: u8 = 7;
 const L_CAP_REVOKE: u8 = 8;
+const L_BUNDLE_HELD: u8 = 9;
+const L_BUNDLE_DELIVERED: u8 = 10;
 
 fn ledger_kind_name(k: u8) -> &'static str {
     match k {
@@ -294,6 +348,8 @@ fn ledger_kind_name(k: u8) -> &'static str {
         L_TASK_HANDOFF => "task_handoff",
         L_QUORUM_COMMIT => "quorum_commit",
         L_CAP_REVOKE => "capability_revoke",
+        L_BUNDLE_HELD => "bundle_held",
+        L_BUNDLE_DELIVERED => "bundle_delivered",
         _ => "unknown",
     }
 }
@@ -308,6 +364,8 @@ fn ledger_kind_code(s: &str) -> Option<u8> {
         "task_handoff" => Some(L_TASK_HANDOFF),
         "quorum_commit" => Some(L_QUORUM_COMMIT),
         "capability_revoke" => Some(L_CAP_REVOKE),
+        "bundle_held" => Some(L_BUNDLE_HELD),
+        "bundle_delivered" => Some(L_BUNDLE_DELIVERED),
         _ => None,
     }
 }
@@ -1061,7 +1119,7 @@ struct SimReport {
 }
 
 fn run_mesh_sim(ledger_path: &str) -> Result<SimReport, String> {
-    let key = default_key();
+    let key = load_key()?;
     let mut sim = Box::new(MeshSim::new(key));
     let total = SIM_TICKS as usize;
     let mut samples: Vec<u64> = vec![0u64; total];
@@ -1206,7 +1264,7 @@ fn validate_partition_report(r: &SimReport) -> Result<(), String> {
 // raw-frame / UDP loopback fail-closed transport tests
 // ---------------------------------------------------------------------------
 fn run_transport_test(emit_frame: Option<&str>) -> Result<(), String> {
-    let key = default_key();
+    let key = load_key()?;
     let mut payload = [0u8; MAX_PAYLOAD];
     let mut i = 0usize;
     while i < 40 {
@@ -1359,7 +1417,7 @@ fn run_transport_test(emit_frame: Option<&str>) -> Result<(), String> {
 
 fn verify_frame_file(path: &str) -> Result<(), String> {
     let bytes = std::fs::read(path).map_err(|e| format!("read frame {path}: {e}"))?;
-    let key = default_key();
+    let key = load_key()?;
     let f = Frame::decode(&bytes, &key).map_err(|e| format!("frame rejected: {e}"))?;
     println!(
         "nomad verify-frame kind {} src {} dst {} seq {} payload_len {} result ok",
@@ -1914,6 +1972,545 @@ fn run_certify(out_path: &str) -> Result<(), String> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// deployable node runtime: real UDP sockets, AES-256-GCM sealed payloads,
+// store-and-forward bundles, ACKs, and an append-only persistent ledger
+// ---------------------------------------------------------------------------
+const KIND_ACK: u8 = 3;
+const SEAL_OVERHEAD: usize = 28;
+const NODE_MAX_PLAIN: usize = MAX_PAYLOAD - SEAL_OVERHEAD;
+const NODE_DATA_MAX: usize = NODE_MAX_PLAIN - 10;
+
+fn frame_aad(kind: u8, src: u16, dst: u16, seq: u32, epoch: u32) -> [u8; 13] {
+    let mut aad = [0u8; 13];
+    aad[0] = kind;
+    aad[1..3].copy_from_slice(&src.to_be_bytes());
+    aad[3..5].copy_from_slice(&dst.to_be_bytes());
+    aad[5..9].copy_from_slice(&seq.to_be_bytes());
+    aad[9..13].copy_from_slice(&epoch.to_be_bytes());
+    aad
+}
+
+fn seal_payload(
+    key: &[u8; 32],
+    aad: &[u8],
+    plain: &[u8],
+    out: &mut [u8; MAX_PAYLOAD],
+) -> Result<usize, String> {
+    use aes_gcm::aead::{Aead, AeadCore, OsRng, Payload};
+    use aes_gcm::{Aes256Gcm, KeyInit};
+    if plain.len() > NODE_MAX_PLAIN {
+        return Err("plain payload too large".into());
+    }
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| "bad aes key".to_string())?;
+    let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
+    let ct = cipher
+        .encrypt(&nonce, Payload { msg: plain, aad })
+        .map_err(|_| "aead encrypt failed".to_string())?;
+    if 12 + ct.len() > MAX_PAYLOAD {
+        return Err("sealed payload too large".into());
+    }
+    out[..12].copy_from_slice(&nonce);
+    out[12..12 + ct.len()].copy_from_slice(&ct);
+    Ok(12 + ct.len())
+}
+
+fn open_payload(
+    key: &[u8; 32],
+    aad: &[u8],
+    sealed: &[u8],
+    out: &mut [u8; MAX_PAYLOAD],
+) -> Result<usize, String> {
+    use aes_gcm::aead::{Aead, Payload};
+    use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
+    if sealed.len() < 12 + 16 {
+        return Err("sealed payload too short".into());
+    }
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| "bad aes key".to_string())?;
+    let nonce = Nonce::from_slice(&sealed[..12]);
+    let pt = cipher
+        .decrypt(nonce, Payload { msg: &sealed[12..], aad })
+        .map_err(|_| "aead decrypt failed".to_string())?;
+    if pt.len() > MAX_PAYLOAD {
+        return Err("plain payload too large".into());
+    }
+    out[..pt.len()].copy_from_slice(&pt);
+    Ok(pt.len())
+}
+
+fn seal_node_frame(
+    key: &[u8; 32],
+    kind: u8,
+    src: u16,
+    dst: u16,
+    seq: u32,
+    epoch: u32,
+    plain: &[u8],
+    out: &mut [u8; MAX_FRAME],
+) -> Result<usize, String> {
+    let aad = frame_aad(kind, src, dst, seq, epoch);
+    let mut sealed = [0u8; MAX_PAYLOAD];
+    let slen = seal_payload(key, &aad, plain, &mut sealed)?;
+    let frame = Frame {
+        kind,
+        src,
+        dst,
+        seq,
+        epoch,
+        len: slen as u16,
+        payload: sealed,
+    };
+    Ok(frame.encode(out, key))
+}
+
+fn start_seq() -> u32 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(1);
+    ((ms & 0x7FFF_FFFF) as u32).max(1)
+}
+
+fn parse_u32_flag(s: &str) -> Result<u32, String> {
+    let t = s.trim();
+    if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        u32::from_str_radix(h, 16).map_err(|_| format!("bad hex value {s}"))
+    } else {
+        t.parse::<u32>().map_err(|_| format!("bad integer value {s}"))
+    }
+}
+
+struct NodeLedger {
+    path: String,
+    next_seq: u64,
+    prev: [u8; 32],
+    len: usize,
+}
+
+impl NodeLedger {
+    fn open(path: &str) -> Result<Self, String> {
+        if Path::new(path).exists() {
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| format!("read ledger {path}: {e}"))?;
+            if text.trim().is_empty() {
+                return Ok(NodeLedger {
+                    path: path.to_string(),
+                    next_seq: 0,
+                    prev: [0u8; 32],
+                    len: 0,
+                });
+            }
+            let (count, head) = verify_ledger_file(path)?;
+            let prev = parse_hex32(&head).ok_or_else(|| "bad ledger head hex".to_string())?;
+            return Ok(NodeLedger {
+                path: path.to_string(),
+                next_seq: count as u64,
+                prev,
+                len: count,
+            });
+        }
+        Ok(NodeLedger {
+            path: path.to_string(),
+            next_seq: 0,
+            prev: [0u8; 32],
+            len: 0,
+        })
+    }
+
+    fn append(&mut self, kind: u8, tick: u64, actor: u16, detail: u64) -> Result<(), String> {
+        use std::io::Write;
+        let hash = hash_ledger_entry(self.next_seq, kind, tick, actor, detail, &self.prev);
+        let line = format!(
+            "{{\"seq\":{},\"kind\":\"{}\",\"tick\":{},\"actor\":{},\"detail\":{},\"prev\":\"{}\",\"hash\":\"{}\"}}\n",
+            self.next_seq,
+            ledger_kind_name(kind),
+            tick,
+            actor,
+            detail,
+            hex_bytes(&self.prev),
+            hex_bytes(&hash)
+        );
+        if let Some(parent) = Path::new(&self.path).parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("create ledger dir: {e}"))?;
+            }
+        }
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .map_err(|e| format!("open ledger {}: {e}", self.path))?;
+        f.write_all(line.as_bytes())
+            .map_err(|e| format!("append ledger: {e}"))?;
+        f.sync_data().ok();
+        self.prev = hash;
+        self.next_seq += 1;
+        self.len += 1;
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct NodePeer {
+    id: Option<u16>,
+    addr: std::net::SocketAddr,
+}
+
+fn parse_peers(spec: &str) -> Result<Vec<NodePeer>, String> {
+    use std::net::ToSocketAddrs;
+    let mut out = Vec::new();
+    for raw in spec.split(',') {
+        let item = raw.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let (id, hostport) = match item.split_once('@') {
+            Some((a, b)) => (
+                Some(
+                    a.parse::<u16>()
+                        .map_err(|_| format!("bad peer id in {item}"))?,
+                ),
+                b,
+            ),
+            None => (None, item),
+        };
+        let addr = hostport
+            .to_socket_addrs()
+            .map_err(|e| format!("resolve peer {item}: {e}"))?
+            .next()
+            .ok_or_else(|| format!("resolve peer {item}: no address"))?;
+        out.push(NodePeer { id, addr });
+    }
+    Ok(out)
+}
+
+#[derive(Clone)]
+struct HeldBundle {
+    id: u32,
+    orig: u16,
+    dst: u16,
+    ttl: u8,
+    dlen: u8,
+    data: [u8; NODE_DATA_MAX],
+}
+
+fn run_send(args: &[String]) -> Result<(), String> {
+    let id: u16 = arg_after(args, "--id")
+        .ok_or("send needs --id <src>")?
+        .parse()
+        .map_err(|_| "bad --id")?;
+    if id as usize >= NODES {
+        return Err("source id out of range (0..31)".into());
+    }
+    let dst: u16 = arg_after(args, "--to")
+        .ok_or("send needs --to <dst>")?
+        .parse()
+        .map_err(|_| "bad --to")?;
+    if dst as usize >= NODES {
+        return Err("destination id out of range (0..31)".into());
+    }
+    let via = arg_after(args, "--via").ok_or("send needs --via <host:port>")?;
+    let peers = parse_peers(&via)?;
+    if peers.is_empty() {
+        return Err("no --via peer".into());
+    }
+    let key = load_key()?;
+    let data_s = arg_after(args, "--data").unwrap_or_else(|| "nomad".to_string());
+    let data = data_s.as_bytes();
+    if data.len() > NODE_DATA_MAX {
+        return Err(format!("data too long: {} > {} bytes", data.len(), NODE_DATA_MAX));
+    }
+    let ttl: u8 = arg_after(args, "--ttl")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(32);
+    let bundle: u32 = arg_after(args, "--bundle")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+    let mut plain = [0u8; NODE_MAX_PLAIN];
+    plain[0..4].copy_from_slice(&bundle.to_be_bytes());
+    plain[4..6].copy_from_slice(&id.to_be_bytes());
+    plain[6..8].copy_from_slice(&dst.to_be_bytes());
+    plain[8] = ttl;
+    plain[9] = data.len() as u8;
+    plain[10..10 + data.len()].copy_from_slice(data);
+    let plen = 10 + data.len();
+    let seq = start_seq();
+    let epoch = 0u32;
+    let mut out = [0u8; MAX_FRAME];
+    let n = seal_node_frame(&key, KIND_DATA, id, dst, seq, epoch, &plain[..plen], &mut out)?;
+    let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("bind send socket: {e}"))?;
+    let mut sent = 0usize;
+    for p in &peers {
+        match sock.send_to(&out[..n], p.addr) {
+            Ok(_) => sent += 1,
+            Err(e) => eprintln!("nomad send via {} failed: {e}", p.addr),
+        }
+    }
+    if sent == 0 {
+        return Err("send failed to all --via peers".into());
+    }
+    println!(
+        "nomad send bundle {} src {} dst {} ttl {} bytes {} via {} frames {} result ok",
+        bundle,
+        id,
+        dst,
+        ttl,
+        data.len(),
+        sent,
+        sent
+    );
+    Ok(())
+}
+
+fn run_node(args: &[String]) -> Result<(), String> {
+    let id: u16 = arg_after(args, "--id")
+        .ok_or("node needs --id <0..31>")?
+        .parse()
+        .map_err(|_| "bad --id")?;
+    if id as usize >= NODES {
+        return Err("node id out of range (0..31)".into());
+    }
+    let listen = arg_after(args, "--listen").ok_or("node needs --listen <host:port>")?;
+    let peers = parse_peers(&arg_after(args, "--peers").unwrap_or_default())?;
+    let ledger_path = arg_after(args, "--ledger")
+        .unwrap_or_else(|| format!("witness/nomad_node_{id}.jsonl"));
+    let interval_ms: u64 = arg_after(args, "--interval-ms")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(50)
+        .max(5);
+    let mut ver: u32 = match arg_after(args, "--ver") {
+        Some(s) => parse_u32_flag(&s)?,
+        None => 0,
+    };
+    let mut digest: u32 = match arg_after(args, "--digest") {
+        Some(s) => parse_u32_flag(&s)?,
+        None => 0,
+    };
+    let key = load_key()?;
+    let sock = UdpSocket::bind(&listen).map_err(|e| format!("bind node {listen}: {e}"))?;
+    sock.set_nonblocking(true)
+        .map_err(|e| format!("set nonblocking: {e}"))?;
+    let local = sock.local_addr().map_err(|e| format!("node local addr: {e}"))?;
+    let mut ledger = NodeLedger::open(&ledger_path)?;
+    ledger.append(L_ATTESTATION, 0, id, ((ver as u64) << 32) | digest as u64)?;
+    println!(
+        "nomad node listening on {} id {} peers {} ver {} digest 0x{:08x} ledger {}",
+        local,
+        id,
+        peers.len(),
+        ver,
+        digest,
+        ledger_path
+    );
+    let mut seq = start_seq();
+    let mut replay = ReplayTable::new();
+    let mut held: Vec<HeldBundle> = Vec::new();
+    let mut delivered = [0u64; 8];
+    let mut rxbuf = [0u8; MAX_FRAME];
+    let mut tick: u64 = 0;
+    let mut last_tick = Instant::now();
+    loop {
+        let now = Instant::now();
+        if now.duration_since(last_tick).as_millis() as u64 >= interval_ms {
+            last_tick = now;
+            tick += 1;
+
+            // retry held bundles (store-and-forward)
+            let mut i = 0usize;
+            while i < held.len() {
+                if held[i].ttl <= 1 || held[i].dst == id {
+                    held.remove(i);
+                    continue;
+                }
+                held[i].ttl -= 1;
+                let h = held[i].clone();
+                let mut plain = [0u8; NODE_MAX_PLAIN];
+                plain[0..4].copy_from_slice(&h.id.to_be_bytes());
+                plain[4..6].copy_from_slice(&h.orig.to_be_bytes());
+                plain[6..8].copy_from_slice(&h.dst.to_be_bytes());
+                plain[8] = h.ttl;
+                plain[9] = h.dlen;
+                plain[10..10 + h.dlen as usize].copy_from_slice(&h.data[..h.dlen as usize]);
+                seq = seq.wrapping_add(1).max(1);
+                let mut out = [0u8; MAX_FRAME];
+                let plen = 10 + h.dlen as usize;
+                if let Ok(n) = seal_node_frame(
+                    &key,
+                    KIND_DATA,
+                    id,
+                    h.dst,
+                    seq,
+                    tick as u32,
+                    &plain[..plen],
+                    &mut out,
+                ) {
+                    for p in &peers {
+                        let _ = sock.send_to(&out[..n], p.addr);
+                    }
+                }
+                i += 1;
+            }
+
+            // advertise current state version/digest
+            seq = seq.wrapping_add(1).max(1);
+            let mut sync_plain = [0u8; 8];
+            sync_plain[0..4].copy_from_slice(&ver.to_be_bytes());
+            sync_plain[4..8].copy_from_slice(&digest.to_be_bytes());
+            let mut out = [0u8; MAX_FRAME];
+            if let Ok(n) = seal_node_frame(
+                &key,
+                KIND_SYNC,
+                id,
+                255,
+                seq,
+                tick as u32,
+                &sync_plain,
+                &mut out,
+            ) {
+                for p in &peers {
+                    let _ = sock.send_to(&out[..n], p.addr);
+                }
+            }
+        }
+
+        loop {
+            match sock.recv_from(&mut rxbuf) {
+                Ok((n, from)) => {
+                    let rx = match Frame::decode(&rxbuf[..n], &key) {
+                        Ok(f) => f,
+                        Err(reason) => {
+                            println!(
+                                "nomad node reject frame from {} reason {} tick {}",
+                                from, reason, tick
+                            );
+                            continue;
+                        }
+                    };
+                    if !replay.accept(rx.src, rx.seq) {
+                        println!(
+                            "nomad node reject frame from {} src {} reason replay tick {}",
+                            from, rx.src, tick
+                        );
+                        continue;
+                    }
+                    let aad = frame_aad(rx.kind, rx.src, rx.dst, rx.seq, rx.epoch);
+                    let mut plain = [0u8; MAX_PAYLOAD];
+                    let plen = match open_payload(&key, &aad, &rx.payload[..rx.len as usize], &mut plain) {
+                        Ok(l) => l,
+                        Err(reason) => {
+                            println!(
+                                "nomad node reject frame from {} src {} reason {} tick {}",
+                                from, rx.src, reason, tick
+                            );
+                            continue;
+                        }
+                    };
+                    match rx.kind {
+                        KIND_SYNC => {
+                            if plen >= 8 {
+                                let pver = u32::from_be_bytes([plain[0], plain[1], plain[2], plain[3]]);
+                                let pdig = u32::from_be_bytes([plain[4], plain[5], plain[6], plain[7]]);
+                                let mut applied = 0u8;
+                                if pver > ver || (pver == ver && pdig > digest) {
+                                    ver = pver;
+                                    digest = pdig;
+                                    applied = 1;
+                                }
+                                println!(
+                                    "nomad node sync from {} state_ver {} state_digest 0x{:08x} applied {} tick {}",
+                                    rx.src, pver, pdig, applied, tick
+                                );
+                            }
+                        }
+                        KIND_DATA => {
+                            if plen < 10 {
+                                continue;
+                            }
+                            let bid = u32::from_be_bytes([plain[0], plain[1], plain[2], plain[3]]);
+                            let orig = u16::from_be_bytes([plain[4], plain[5]]);
+                            let bdst = u16::from_be_bytes([plain[6], plain[7]]);
+                            let bttl = plain[8];
+                            let dlen = plain[9] as usize;
+                            if dlen > NODE_DATA_MAX || 10 + dlen > plen {
+                                continue;
+                            }
+                            if bdst == id {
+                                let known = if (bid as usize) < 512 {
+                                    let idx = bid as usize;
+                                    (delivered[idx / 64] & (1u64 << (idx % 64))) != 0
+                                } else {
+                                    false
+                                };
+                                if !known {
+                                    if (bid as usize) < 512 {
+                                        let idx = bid as usize;
+                                        delivered[idx / 64] |= 1u64 << (idx % 64);
+                                    }
+                                    ledger.append(L_BUNDLE_DELIVERED, tick, orig, bid as u64)?;
+                                    println!(
+                                        "nomad node delivered bundle {} from {} at tick {} bytes {}",
+                                        bid, orig, tick, dlen
+                                    );
+                                    let mut ack = [0u8; 6];
+                                    ack[0..4].copy_from_slice(&bid.to_be_bytes());
+                                    ack[4..6].copy_from_slice(&orig.to_be_bytes());
+                                    seq = seq.wrapping_add(1).max(1);
+                                    let mut out = [0u8; MAX_FRAME];
+                                    if let Ok(an) = seal_node_frame(
+                                        &key,
+                                        KIND_ACK,
+                                        id,
+                                        rx.src,
+                                        seq,
+                                        tick as u32,
+                                        &ack,
+                                        &mut out,
+                                    ) {
+                                        let _ = sock.send_to(&out[..an], from);
+                                    }
+                                }
+                            } else if bttl > 1 {
+                                let exists = held.iter().any(|h| h.id == bid && h.orig == orig);
+                                if !exists {
+                                    let mut data = [0u8; NODE_DATA_MAX];
+                                    data[..dlen].copy_from_slice(&plain[10..10 + dlen]);
+                                    held.push(HeldBundle {
+                                        id: bid,
+                                        orig,
+                                        dst: bdst,
+                                        ttl: bttl,
+                                        dlen: dlen as u8,
+                                        data,
+                                    });
+                                    ledger.append(L_BUNDLE_HELD, tick, id, bid as u64)?;
+                                    println!(
+                                        "nomad node held bundle {} from {} dst {} ttl {} at tick {}",
+                                        bid, orig, bdst, bttl, tick
+                                    );
+                                }
+                            }
+                        }
+                        KIND_ACK => {
+                            if plen >= 6 {
+                                let bid = u32::from_be_bytes([plain[0], plain[1], plain[2], plain[3]]);
+                                let orig = u16::from_be_bytes([plain[4], plain[5]]);
+                                held.retain(|h| !(h.id == bid && h.orig == orig));
+                                println!("nomad node ack bundle {} from {} at tick {}", bid, orig, tick);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => break,
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 fn arg_after(args: &[String], flag: &str) -> Option<String> {
     let mut i = 0usize;
     while i + 1 < args.len() {
@@ -2082,6 +2679,9 @@ pub fn cli(cmd: &str, args: &[String]) -> Option<Result<(), String>> {
                 .ok_or_else(|| "usage: nomad verify-frame <frame.bin> [--file <path>]".to_string())?;
             verify_frame_file(&path)
         })()),
+        "keygen" => Some(run_keygen(arg_after(args, "--out").as_deref())),
+        "node" => Some(run_node(args)),
+        "send" => Some(run_send(args)),
         _ => None,
     }
 }
