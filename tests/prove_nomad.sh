@@ -25,6 +25,9 @@ cleanup() {
     if [ -n "$PCC_PID" ]; then kill "$PCC_PID" 2>/dev/null || true; fi
     if [ -n "$NODE0_PID" ]; then kill "$NODE0_PID" 2>/dev/null || true; fi
     if [ -n "$NODE1_PID" ]; then kill "$NODE1_PID" 2>/dev/null || true; fi
+    if [ -f "$TMP/byz_node_pids" ]; then
+        while read -r p; do kill "$p" 2>/dev/null || true; done < "$TMP/byz_node_pids"
+    fi
     rm -rf "$TMP"
 }
 trap cleanup EXIT
@@ -358,5 +361,64 @@ echo "  ✓ node 1 restarted on the same ledger: chain valid, entries $BEFORE ->
 unset NOMAD_MESH_KEY_FILE
 export NOMAD_MESH_KEY='nomad-test-key-32-bytes-minimum!!'
 
+
+echo "== 11. live 32-node UDP Byzantine quorum: 10 malicious processes quarantined, 0 corrupted commits =="
+unset NOMAD_MESH_KEY
+export NOMAD_MESH_KEY_FILE="$TMP/node_key.hex"
+: > "$TMP/byz_node_pids"
+BYZ_LOG_DIR="$TMP/byznet"
+mkdir -p "$BYZ_LOG_DIR"
+for i in $(seq 0 31); do
+    port=$((19900 + i))
+    peers=""
+    for j in $(seq 0 31); do
+        if [ "$j" -ne "$i" ]; then
+            pj=$((19900 + j))
+            if [ -z "$peers" ]; then
+                peers="$j@127.0.0.1:$pj"
+            else
+                peers="$peers,$j@127.0.0.1:$pj"
+            fi
+        fi
+    done
+    if [ $((i % 3)) -eq 2 ]; then
+        "$COYOTE" node --id "$i" --listen "127.0.0.1:$port" --peers "$peers" --ledger "$BYZ_LOG_DIR/node$i.jsonl" --interval-ms 40 --vote-round 0 --vote-digest 0xca000001 --vote-coord 1000 --equiv-digest 0xca000001 --equiv-coord 2000 > "$BYZ_LOG_DIR/node$i.log" 2>&1 &
+    else
+        "$COYOTE" node --id "$i" --listen "127.0.0.1:$port" --peers "$peers" --ledger "$BYZ_LOG_DIR/node$i.jsonl" --interval-ms 40 --vote-round 0 --vote-digest 0xca000001 --vote-coord 4242 > "$BYZ_LOG_DIR/node$i.log" 2>&1 &
+    fi
+    echo $! >> "$TMP/byz_node_pids"
+done
+for _ in $(seq 1 240); do
+    if grep -q "nomad node commit round 0" "$BYZ_LOG_DIR/node0.log" 2>/dev/null && [ "$(grep -c 'quarantine peer' "$BYZ_LOG_DIR/node0.log" 2>/dev/null || true)" -ge 10 ]; then
+        break
+    fi
+    sleep 0.05
+done
+grep -q "nomad node commit round 0 digest 0xca000001 canonical_votes 22 corrupted 0" "$BYZ_LOG_DIR/node0.log" || { tail -n 20 "$BYZ_LOG_DIR/node0.log" >&2; fail "live Byzantine quorum did not commit on node 0"; }
+QCOUNT="$(grep -c 'quarantine peer' "$BYZ_LOG_DIR/node0.log")"
+[ "$QCOUNT" -eq 10 ] || { tail -n 20 "$BYZ_LOG_DIR/node0.log" >&2; fail "node 0 quarantined $QCOUNT peers (expected 10)"; }
+grep -q 'reason equivocation' "$BYZ_LOG_DIR/node0.log" || fail "node 0 did not detect equivocation"
+QIDS="$(awk '/quarantine peer/ {for(i=1;i<=NF;i++) if($i=="peer"){print $(i+1); break}}' "$BYZ_LOG_DIR/node0.log" | sort -n | tr '\n' ' ')"
+[ "$QIDS" = "2 5 8 11 14 17 20 23 26 29 " ] || fail "quarantined ids mismatch: $QIDS"
+HONEST_COMMITS=0
+for i in $(seq 0 31); do
+    if [ $((i % 3)) -ne 2 ]; then
+        grep -q "nomad node commit round 0 digest 0xca000001 canonical_votes 22 corrupted 0" "$BYZ_LOG_DIR/node$i.log" || { tail -n 20 "$BYZ_LOG_DIR/node$i.log" >&2; fail "honest node $i did not commit"; }
+        HONEST_COMMITS=$((HONEST_COMMITS + 1))
+    fi
+done
+[ "$HONEST_COMMITS" -eq 22 ] || fail "expected 22 honest commits, got $HONEST_COMMITS"
+CORRUPT="$(cat "$BYZ_LOG_DIR"/node*.log | grep 'nomad node commit' | grep -vc 'corrupted 0' || true)"
+[ "$CORRUPT" -eq 0 ] || fail "corrupted commit observed"
+"$COYOTE" verify-chain --file "$BYZ_LOG_DIR/node0.jsonl" > "$TMP/verify_byznet.log" 2>&1 || { cat "$TMP/verify_byznet.log" >&2; fail "verify live byzantine node ledger"; }
+assert_has "$TMP/verify_byznet.log" "result ok"
+[ "$(grep -c '"kind":"byzantine_quarantine"' "$BYZ_LOG_DIR/node0.jsonl")" -eq 10 ] || fail "live node0 ledger quarantine count"
+[ "$(grep -c '"kind":"capability_revoke"' "$BYZ_LOG_DIR/node0.jsonl")" -eq 10 ] || fail "live node0 ledger cap revoke count"
+[ "$(grep -c '"kind":"quorum_commit"' "$BYZ_LOG_DIR/node0.jsonl")" -eq 1 ] || fail "live node0 ledger quorum commit count"
+while read -r p; do kill "$p" 2>/dev/null || true; done < "$TMP/byz_node_pids"
+: > "$TMP/byz_node_pids"
+unset NOMAD_MESH_KEY_FILE
+export NOMAD_MESH_KEY='nomad-test-key-32-bytes-minimum!!'
+echo "  ✓ 32 live UDP node processes: 22 honest committed round 0 with 22 canonical votes, 10 equivocating peers (ids 2..29) quarantined with capability revoke, 0 corrupted commits"
 
 echo "ALL COYOTE-NOMAD PROOFS PASSED"

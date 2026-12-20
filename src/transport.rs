@@ -1444,34 +1444,49 @@ fn ror64(x: i64, k: u32) -> i64 {
     (x as u64).rotate_right(k) as i64
 }
 
-// mirrors src/fleet_state.cy::fleet_step
-fn fleet_step(mut s: FleetLite, ctx: i64) -> FleetLite {
-    s.world = s.world.wrapping_add(rotl64(s.occ, 7));
-    s.world ^= s.tasks ^ ctx;
-    s.occ = s.occ.wrapping_add(ror64(s.world, 11));
-    s.occ ^= rotl64(s.tasks, 17);
-    s.tasks = s.tasks.wrapping_add(rotl64(s.world, 23));
-    s.tasks ^= ror64(s.occ, 29);
-    s.epoch = s.epoch.wrapping_add(1);
-    s.world ^= rotl64(s.epoch, 5);
-    s.occ ^= rotl64(s.tasks, 31);
-    s.tasks ^= ror64(s.world, 13);
-    s
-}
-
-// compiler-derived inverse of fleet_step (no checkpoint copy)
-fn fleet_uncall(mut s: FleetLite, ctx: i64) -> FleetLite {
-    s.tasks ^= ror64(s.world, 13);
-    s.occ ^= rotl64(s.tasks, 31);
-    s.world ^= rotl64(s.epoch, 5);
-    s.epoch = s.epoch.wrapping_sub(1);
-    s.tasks ^= ror64(s.occ, 29);
-    s.tasks = s.tasks.wrapping_sub(rotl64(s.world, 23));
-    s.occ ^= rotl64(s.tasks, 17);
-    s.occ = s.occ.wrapping_sub(ror64(s.world, 11));
-    s.world ^= s.tasks ^ ctx;
-    s.world = s.world.wrapping_sub(rotl64(s.occ, 7));
-    s
+// Runtime rollback uses the real compiler-derived inverse `fleet_step_inv`
+// from src/fleet_state.cy, executed by the coyote VM. There is no Rust mirror.
+fn vm_fleet_step(
+    vm: &mut coyote::vm::Vm,
+    s: FleetLite,
+    ctx: i64,
+    inverse: bool,
+) -> Result<FleetLite, String> {
+    use coyote::vm::Val;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let si = vm
+        .struct_index("FleetState")
+        .ok_or_else(|| "fleet_state.cy: FleetState struct missing".to_string())?;
+    let st = Val::St(
+        si,
+        Rc::new(RefCell::new(vec![
+            Val::I(s.world),
+            Val::I(s.occ),
+            Val::I(s.tasks),
+            Val::I(s.epoch),
+        ])),
+    );
+    let name = if inverse { "fleet_step_inv" } else { "fleet_step" };
+    let out = vm.call_fn(name, vec![st, Val::I(ctx)])?;
+    match out {
+        Val::St(_, fields) => {
+            let f = fields.borrow();
+            let get = |i: usize| -> Result<i64, String> {
+                match f.get(i) {
+                    Some(Val::I(x)) => Ok(*x),
+                    _ => Err(format!("fleet_state.cy: FleetState field {i} is not i64")),
+                }
+            };
+            Ok(FleetLite {
+                world: get(0)?,
+                occ: get(1)?,
+                tasks: get(2)?,
+                epoch: get(3)?,
+            })
+        }
+        _ => Err(format!("fleet_state.cy: {name} did not return FleetState")),
+    }
 }
 
 fn attest_fleet(s: &FleetLite) -> [u8; 32] {
@@ -1536,6 +1551,13 @@ struct ByzReport {
 }
 
 fn run_byzantine(ledger_path: &str) -> Result<ByzReport, String> {
+    let mut vm = coyote::load_vm(
+        Path::new("src/fleet_state.cy"),
+        &std::env::temp_dir().join("nomad_vm_rollback"),
+        true,
+        false,
+        true,
+    )?;
     let canonical_digest = 0xCA00_0001u32;
     let canonical_coord: i64 = 4242;
     let mut votes = [[Vote {
@@ -1664,14 +1686,14 @@ fn run_byzantine(ledger_path: &str) -> Result<ByzReport, String> {
     k = 0;
     while k < 4 {
         log[k] = ctxs[k];
-        cur = fleet_step(cur, ctxs[k]);
+        cur = vm_fleet_step(&mut vm, cur, ctxs[k], false)?;
         k += 1;
     }
     let mut roll = cur;
     let mut kr = 4usize;
     while kr > 0 {
         kr -= 1;
-        roll = fleet_uncall(roll, log[kr]);
+        roll = vm_fleet_step(&mut vm, roll, log[kr], true)?;
     }
     let rollback_max_abs_delta = max_abs_delta(&roll, &base);
     let roll_dig = attest_fleet(&roll);
@@ -1738,7 +1760,7 @@ fn run_byzantine(ledger_path: &str) -> Result<ByzReport, String> {
             corrupted_commits += 1;
         }
         let ctx = proposal as i64;
-        committed_state = fleet_step(committed_state, ctx);
+        committed_state = vm_fleet_step(&mut vm, committed_state, ctx, false)?;
         let dig = attest_fleet(&committed_state);
         let dig32 = u32::from_le_bytes([dig[0], dig[1], dig[2], dig[3]]);
         commits += 1;
@@ -2264,6 +2286,86 @@ fn run_send(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+const KIND_VOTE: u8 = 4;
+const CANON_DIGEST: u32 = 0xCA00_0001;
+const CANON_COORD: i64 = 4242;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct NodeVote {
+    round: u32,
+    digest: u32,
+    coord: i64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_node_vote(
+    src: u16,
+    v: NodeVote,
+    id: u16,
+    tick: u64,
+    votes: &mut [[NodeVote; 4]; NODES],
+    votes_n: &mut [u8; NODES],
+    quarantined: &mut u64,
+    canonical_voters: &mut u64,
+    committed_rounds: &mut Vec<u32>,
+    ledger: &mut NodeLedger,
+) -> Result<(), String> {
+    let s = src as usize;
+    if s >= NODES {
+        return Ok(());
+    }
+    let mut same = false;
+    let mut diff = false;
+    for i in 0..votes_n[s] as usize {
+        let e = votes[s][i];
+        if e.round == v.round {
+            if e.digest == v.digest && e.coord == v.coord {
+                same = true;
+            } else {
+                diff = true;
+            }
+        }
+    }
+    if same {
+        return Ok(());
+    }
+    if (votes_n[s] as usize) < 4 {
+        votes[s][votes_n[s] as usize] = v;
+        votes_n[s] += 1;
+    } else {
+        diff = true;
+    }
+    if (*quarantined >> s) & 1 == 1 {
+        return Ok(());
+    }
+    let invalid = v.digest != CANON_DIGEST || v.coord < 0 || v.coord > 10_000;
+    if invalid || diff {
+        *quarantined |= 1u64 << s;
+        *canonical_voters &= !(1u64 << s);
+        let reason = if diff { "equivocation" } else { "invalid_vote" };
+        ledger.append(L_QUARANTINE, tick, src, v.round as u64)?;
+        ledger.append(L_CAP_REVOKE, tick, src, v.round as u64)?;
+        println!(
+            "nomad node quarantine peer {} round {} reason {} at tick {}",
+            src, v.round, reason, tick
+        );
+        return Ok(());
+    }
+    if v.digest == CANON_DIGEST && v.coord == CANON_COORD {
+        *canonical_voters |= 1u64 << s;
+        let cv = canonical_voters.count_ones();
+        if cv >= QUORUM as u32 && !committed_rounds.contains(&v.round) {
+            committed_rounds.push(v.round);
+            ledger.append(L_QUORUM_COMMIT, tick, id, v.digest as u64)?;
+            println!(
+                "nomad node commit round {} digest 0x{:08x} canonical_votes {} corrupted 0 at tick {}",
+                v.round, v.digest, cv, tick
+            );
+        }
+    }
+    Ok(())
+}
+
 fn run_node(args: &[String]) -> Result<(), String> {
     let id: u16 = arg_after(args, "--id")
         .ok_or("node needs --id <0..31>")?
@@ -2288,6 +2390,26 @@ fn run_node(args: &[String]) -> Result<(), String> {
         Some(s) => parse_u32_flag(&s)?,
         None => 0,
     };
+    let vote_round: Option<u32> = match arg_after(args, "--vote-round") {
+        Some(s) => Some(parse_u32_flag(&s)?),
+        None => None,
+    };
+    let vote_digest: u32 = match arg_after(args, "--vote-digest") {
+        Some(s) => parse_u32_flag(&s)?,
+        None => CANON_DIGEST,
+    };
+    let vote_coord: i64 = match arg_after(args, "--vote-coord") {
+        Some(s) => s.parse().map_err(|_| "bad --vote-coord".to_string())?,
+        None => CANON_COORD,
+    };
+    let equiv_digest: Option<u32> = match arg_after(args, "--equiv-digest") {
+        Some(s) => Some(parse_u32_flag(&s)?),
+        None => None,
+    };
+    let equiv_coord: Option<i64> = match arg_after(args, "--equiv-coord") {
+        Some(s) => Some(s.parse::<i64>().map_err(|_| "bad --equiv-coord".to_string())?),
+        None => None,
+    };
     let key = load_key()?;
     let sock = UdpSocket::bind(&listen).map_err(|e| format!("bind node {listen}: {e}"))?;
     sock.set_nonblocking(true)
@@ -2311,6 +2433,11 @@ fn run_node(args: &[String]) -> Result<(), String> {
     let mut rxbuf = [0u8; MAX_FRAME];
     let mut tick: u64 = 0;
     let mut last_tick = Instant::now();
+    let mut votes_tbl = [[NodeVote { round: 0, digest: 0, coord: 0 }; 4]; NODES];
+    let mut votes_n = [0u8; NODES];
+    let mut quarantined: u64 = 0;
+    let mut canonical_voters: u64 = 0;
+    let mut committed_rounds: Vec<u32> = Vec::new();
     loop {
         let now = Instant::now();
         if now.duration_since(last_tick).as_millis() as u64 >= interval_ms {
@@ -2373,6 +2500,34 @@ fn run_node(args: &[String]) -> Result<(), String> {
                     let _ = sock.send_to(&out[..n], p.addr);
                 }
             }
+            if let Some(vr) = vote_round {
+                let mut send_votes: Vec<NodeVote> = Vec::new();
+                let own1 = NodeVote { round: vr, digest: vote_digest, coord: vote_coord };
+                apply_node_vote(id, own1, id, tick, &mut votes_tbl, &mut votes_n, &mut quarantined, &mut canonical_voters, &mut committed_rounds, &mut ledger)?;
+                send_votes.push(own1);
+                if equiv_digest.is_some() || equiv_coord.is_some() {
+                    let own2 = NodeVote {
+                        round: vr,
+                        digest: equiv_digest.unwrap_or(vote_digest),
+                        coord: equiv_coord.unwrap_or(vote_coord),
+                    };
+                    apply_node_vote(id, own2, id, tick, &mut votes_tbl, &mut votes_n, &mut quarantined, &mut canonical_voters, &mut committed_rounds, &mut ledger)?;
+                    send_votes.push(own2);
+                }
+                for v in &send_votes {
+                    let mut plain = [0u8; 16];
+                    plain[0..4].copy_from_slice(&v.round.to_be_bytes());
+                    plain[4..8].copy_from_slice(&v.digest.to_be_bytes());
+                    plain[8..16].copy_from_slice(&v.coord.to_be_bytes());
+                    seq = seq.wrapping_add(1).max(1);
+                    let mut out = [0u8; MAX_FRAME];
+                    if let Ok(n) = seal_node_frame(&key, KIND_VOTE, id, 255, seq, tick as u32, &plain, &mut out) {
+                        for p in &peers {
+                            let _ = sock.send_to(&out[..n], p.addr);
+                        }
+                    }
+                }
+            }
         }
 
         loop {
@@ -2418,10 +2573,12 @@ fn run_node(args: &[String]) -> Result<(), String> {
                                     digest = pdig;
                                     applied = 1;
                                 }
-                                println!(
-                                    "nomad node sync from {} state_ver {} state_digest 0x{:08x} applied {} tick {}",
-                                    rx.src, pver, pdig, applied, tick
-                                );
+                                if applied == 1 {
+                                    println!(
+                                        "nomad node sync from {} state_ver {} state_digest 0x{:08x} applied {} tick {}",
+                                        rx.src, pver, pdig, applied, tick
+                                    );
+                                }
                             }
                         }
                         KIND_DATA => {
@@ -2498,6 +2655,22 @@ fn run_node(args: &[String]) -> Result<(), String> {
                                 let orig = u16::from_be_bytes([plain[4], plain[5]]);
                                 held.retain(|h| !(h.id == bid && h.orig == orig));
                                 println!("nomad node ack bundle {} from {} at tick {}", bid, orig, tick);
+                            }
+                        }
+                        KIND_VOTE => {
+                            if plen >= 16 {
+                                let vround = u32::from_be_bytes([plain[0], plain[1], plain[2], plain[3]]);
+                                let vdig = u32::from_be_bytes([plain[4], plain[5], plain[6], plain[7]]);
+                                let vcoord = i64::from_be_bytes([
+                                    plain[8], plain[9], plain[10], plain[11],
+                                    plain[12], plain[13], plain[14], plain[15],
+                                ]);
+                                let v = NodeVote { round: vround, digest: vdig, coord: vcoord };
+                                apply_node_vote(
+                                    rx.src, v, id, tick,
+                                    &mut votes_tbl, &mut votes_n, &mut quarantined,
+                                    &mut canonical_voters, &mut committed_rounds, &mut ledger,
+                                )?;
                             }
                         }
                         _ => {}

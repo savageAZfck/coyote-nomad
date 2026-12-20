@@ -121,8 +121,8 @@ slightly by machine and load.
 | Measurement | Value |
 |---|---|
 | Hot-loop heap allocations over 2400 ticks | **0** (`ALLOC_COUNT` delta with `COUNTING` around each tick) |
-| p50 tick latency | **0.204667 ms** (certificate; proof run receipt 0.205709 ms) |
-| p99 / max / mean tick latency | 0.338333 ms / 0.459333 ms / 0.201353 ms |
+| p50 tick latency | **0.216875 ms** (certificate; proof run receipt 0.227208 ms) |
+| p99 / max / mean tick latency | 0.34 ms / 0.495583 ms / 0.208757 ms |
 | Multi-hop topology | 32 nodes, ring + chords; chords drop/return dynamically; ticks 420..919 split `{0..15}` and `{16..31}`; heal at tick 920 |
 | Bundles originated / delivered | 86 / 86, 0 pending; 6583 simulated link-loss drops |
 | Authentication failures / replay rejects | 0 / 0 in the honest run |
@@ -165,7 +165,7 @@ inside the measured tick. The real UDP socket path is exercised separately by
 | `revcheck` | `fleet_step ↔ fleet_step_inv`, max \|Δ\| **0.000000** |
 | `rev_emit` | **6494 gates** (2 NOT, 4212 CNOT, 2280 Toffoli), 1984 wires, `garbage_bits_max` **0** |
 | `therm` | `gates 6494 garbage 0 bits Landauer 0.000e0 J`, pass |
-| `prove` (all inputs) | pass, **419 ms** in the proof run (< 15000 ms budget) |
+| `prove` (all inputs) | pass, **434 ms** in the proof run (< 15000 ms budget) |
 | `run` rollback | `rollback_max_abs_delta 0 exact 1` |
 
 ### Blind mission routing (`src/blind_route.cy`)
@@ -174,7 +174,7 @@ inside the measured tick. The real UDP socket path is exercised separately by
 |---|---|
 | `revcheck` | `route_blind ↔ route_blind_inv`, max \|Δ\| **0.000000** |
 | `rev_emit` | **7827 gates** (0 NOT, 4977 CNOT, 2850 Toffoli), 2112 wires, `garbage_bits_max` **0** |
-| `prove` (all inputs) | pass, **447 ms** (< 15000 ms budget) |
+| `prove` (all inputs) | pass, **487 ms** (< 15000 ms budget) |
 | `enc_rev` | faithful true, inverse_labels true, 128-bit labels, 85416 table entries, wrong-key label collisions **0**, verdict pass |
 | `flow` | pass; only declassification is `infer_route`; `main` return public |
 | `dp` | randomized response ε=0.5 × 3 composed sequentially to **ε=1.5** ≤ budget ε=2.0; pass |
@@ -204,6 +204,14 @@ inside the measured tick. The real UDP socket path is exercised separately by
   The chain stayed valid, entry count grew, and bundle 10 was delivered.
 - Wrong-key traffic is rejected by the live node. Missing-key runs fail
   closed with a non-zero exit. Key files are mode 0600.
+- Live 32-process UDP Byzantine quorum: ten malicious node processes
+  sent equivocating votes. All 22 honest nodes detected exactly peers
+  2, 5, 8, ..., 29, revoked their capabilities, committed round 0 with
+  22 canonical votes and 0 corrupted commits, and wrote hash-chained
+  ledgers (10 quarantine, 10 cap revoke, 1 commit).
+- Fleet rollback in `byzantine-test` runs the compiler-derived inverse
+  `fleet_step_inv` from `src/fleet_state.cy` inside the coyote VM. The
+  Rust mirror is removed.
 
 ### Witness ledgers and certificate
 
@@ -245,8 +253,10 @@ unexpectedly succeeds.
 - RF hardware, antennas, jamming waveforms, and GPS-denied navigation
   were not tested here. The daemon runs over any IP link that carries UDP,
   including radio IP bridges.
-- The Byzantine test is a deterministic in-process adversary model. It is
-  not a proof against adaptive network adversaries.
+- The original 32-node in-process adversary model still runs as
+  `byzantine-test`. The live quorum now runs across 32 UDP node processes
+  with real encrypted vote frames. Neither is a proof against adaptive
+  network adversaries.
 - ANE/Metal parity is verified locally by `oracle`. The remote PCC
   attestation manifest is software-grade loopback, not a hardware quote.
   `pcc enc fn` is witness-chained but not part of an oracle CPU-parity
