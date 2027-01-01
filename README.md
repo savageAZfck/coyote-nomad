@@ -107,6 +107,8 @@ commands fail closed without it.
 | `tests/prove_nomad.sh` | Fail-closed verification suite |
 | `Makefile` | `make build`, `make prove`, `make clean` |
 | `PROP_LICENSE.txt` | Source-available license (non-commercial evaluation; no warranty) |
+| `LICENSE` | Coyote Apple source-available license (non-commercial use and sharing; commercial use needs written consent) |
+| `film/` | Two 48-second 4K60 films rendered from pure Rust: S.Y.N.A.P.S.E swarm (`render_swarm.rs`) and COYOTE-NOMAD mesh OS (`render_nomad.rs`); shared graphics core in `gfx.rs`, soundtrack in `audio.rs`, backplates in `assets/`, font atlases in `fonts/` |
 
 ## Build and run
 
@@ -158,6 +160,26 @@ Default ledger paths are `witness/nomad_sim.jsonl`,
 `witness/nomad_partition.jsonl`, and `witness/nomad_byzantine.jsonl`.
 `NOMAD_TRACE_NODE=<id>` or `NOMAD_TRACE_ALL=1` turns on consensus debug
 lines for field diagnosis.
+
+## Films
+
+`film/` holds two 48-second 4K60 films rendered from pure Rust source with
+a procedural soundtrack and no external video editor: the S.Y.N.A.P.S.E
+drone-swarm launch film (`render_swarm.rs`) and the COYOTE-NOMAD mesh OS
+film (`render_nomad.rs`). The film sources are separate from `make build`
+and `make prove`; `ffmpeg` is found at render time from `FFMPEG` or the
+local install paths.
+
+```sh
+cd film
+rustc -O render_nomad.rs -o build/nomad_film
+./build/nomad_film build/coyote_nomad_film_4k60.mp4 3840 2160 60 48
+```
+
+For the swarm film, use `render_swarm.rs` and `build/swarm_film`; preview
+stills come from `./build/swarm_film stills <dir> 1920 1080`. Scenes,
+render receipts, and SHA-256 hashes for both films are in `film/README.md`.
+Rendered MP4s are written under `film/build/` (gitignored).
 
 ## Measured receipts
 
@@ -374,7 +396,8 @@ unexpectedly succeeds.
 - `witness/*.jsonl` and `witness/*.json` are generated artifacts and are
   gitignored; run `make prove` or the CLI verbs to recreate them. `bin/`
   and `target/` are build outputs.
-- No external security audit has been performed. The license in
-  `PROP_LICENSE.txt` is source-available, not OSI-approved open source;
-  review it before commercial use.
+- No external security audit has been performed. `LICENSE` (Coyote Apple
+  license) and `PROP_LICENSE.txt` are source-available, not OSI-approved
+  open source; both allow non-commercial use and need written consent for
+  commercial use. Review both before commercial use.
 - Not certified for weapons, aviation, or safety-critical control.
